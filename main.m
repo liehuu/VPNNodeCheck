@@ -448,6 +448,72 @@ static void VNCAddMarkForLabel(UILabel *label, BOOL ok) {
     } @catch (NSException *e) {}
 }
 
+// ============================================================================
+// 本地化名解析：UI 显示的是中文城市名（如「US - 凤凰城」），
+// 而 aliasName 是英文（如 "US-Phoenix-3"）。
+// 读 App 的 ServerList.strings（zh-Hans.lproj）把英文城市映射成中文。
+//   key 形如 "US::Phoenix::" -> "凤凰城"，"US::::" -> "美国"
+// ============================================================================
+static NSDictionary *gLocTable = nil;
+
+static NSDictionary *VNCLoadLocTable(void) {
+    if (gLocTable) return gLocTable;
+    @try {
+        NSBundle *main = [NSBundle mainBundle];
+        // ServerListUI_ServerListUI.bundle
+        NSString *bundlePath = nil;
+        for (NSString *name in @[@"ServerListUI_ServerListUI", @"ServerListUI"]) {
+            bundlePath = [main pathForResource:name ofType:@"bundle"];
+            if (bundlePath) break;
+        }
+        if (!bundlePath) {
+            VNCLog(@"ServerListUI bundle not found");
+            return nil;
+        }
+        NSBundle *b = [NSBundle bundleWithPath:bundlePath];
+        // 优先当前语言，其次 zh-Hans
+        NSString *lp = [b preferredLocalizations].firstObject ?: @"zh-Hans";
+        NSString *p = [b pathForResource:@"ServerList" ofType:@"strings" inDirectory:nil forLocalization:lp];
+        if (!p) p = [b pathForResource:@"ServerList" ofType:@"strings" inDirectory:nil forLocalization:@"zh-Hans"];
+        if (!p) p = [b pathForResource:@"ServerList" ofType:@"strings" inDirectory:nil forLocalization:@"en"];
+        if (!p) { VNCLog(@"ServerList.strings not found in %@", lp); return nil; }
+        gLocTable = [NSDictionary dictionaryWithContentsOfFile:p];
+        VNCLog(@"loc table loaded: %@ (%lu entries)", p, (unsigned long)gLocTable.count);
+    } @catch (NSException *e) {
+        VNCLog(@"load loc table exception: %@", e);
+    }
+    return gLocTable;
+}
+
+// 把 aliasName（"US-Phoenix-3"）转成 UI 可能显示的中文串
+// 返回可能的多个候选（"凤凰城"、"美国 - 凤凰城"、"US - 凤凰城"…）
+static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv) {
+    NSMutableArray *cands = [NSMutableArray array];
+    if (!sv.aliasName.length) return cands;
+    NSDictionary *t = VNCLoadLocTable();
+    if (!t) return cands;
+    // aliasName 形如 "US-Phoenix-3" → 拆成 country / city / num
+    NSArray *parts = [sv.aliasName componentsSeparatedByString:@"-"];
+    if (parts.count >= 2) {
+        NSString *country = parts[0];
+        NSString *city = parts[1];
+        // 剩余部分是编号（"122" 之类）
+        NSString *num = (parts.count >= 3) ? parts[2] : @"";
+        NSString *cnCountry = t[[NSString stringWithFormat:@"%@::::", country]] ?: country;
+        NSString *cnCity = t[[NSString stringWithFormat:@"%@::%@::", country, city]] ?: city;
+        // 各种 UI 可能拼接形式
+        [cands addObject:cnCity];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, cnCity]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, cnCity]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@ - %@", cnCountry, cnCity, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, num]];
+    }
+    return cands;
+}
+
 // 判断 host 是否像正常的 IP / 域名（加密后的乱码不是）
 static BOOL VNCHostLooksValid(NSString *host) {
     if (!host.length || host.length > 60) return NO;
@@ -502,8 +568,14 @@ static void VNCRefreshMarks(void) {
                 BOOL nameHit = NO;
                 if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) nameHit = YES;
                 else if (sv.clusterName.length && [text isEqualToString:sv.clusterName]) nameHit = YES;
-                else if (sv.aliasName.length && sv.aliasName.length > 2 && [text containsString:sv.aliasName]) nameHit = YES;
-                else if (sv.clusterName.length && sv.clusterName.length > 2 && [text containsString:sv.clusterName]) nameHit = YES;
+                else {
+                    // ★ 中文本地化名（如「US - 凤凰城」「洛杉矶 - 21」）
+                    NSArray *cands = VNCNameCandidates(sv);
+                    for (NSString *c in cands) {
+                        if (c.length >= 2 && [text isEqualToString:c]) { nameHit = YES; break; }
+                        if (c.length >= 3 && [text containsString:c]) { nameHit = YES; break; }
+                    }
+                }
                 if (nameHit) {
                     BOOL ok = NO;
                     @synchronized (gProbeResults) {
