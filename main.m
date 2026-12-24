@@ -409,20 +409,38 @@ static void VNCRunProbes(void) {
 static NSMutableArray<UIView *> *gOverlayViews = nil;
 
 // 遍历视图树（含 layer subviews），找 UILabel 且文字匹配 aliasName
-static void VNCCollectLabels(UIView *root, NSMutableArray *out, int depth) {
-    if (!root || depth > 30) return;
+// ★ SwiftUI 的 Text 不是 UILabel（1.0.7 日志 labels(1) 只扫到 banner 自己）→
+//   扫所有 view 的 accessibilityLabel/Value（SwiftUI 会自动设），
+//   以及 UILabel.text；返回「文字 → view」的列表（用于定位 + 加标记）
+static void VNCCollectTextViews(UIView *root, NSMutableArray *out, int depth) {
+    if (!root || depth > 40) return;
     if ([root isKindOfClass:[UILabel class]]) {
-        [out addObject:root];
+        UILabel *lb = (UILabel *)root;
+        if (lb.text.length) [out addObject:lb];
     }
+    NSString *acc = root.accessibilityLabel;
+    if (acc.length) [out addObject:root];       // 可能是同一 view 两次，去重靠后面
+    NSString *accVal = root.accessibilityValue;
+    if (accVal.length) [out addObject:root];
     for (UIView *sub in root.subviews) {
-        VNCCollectLabels(sub, out, depth + 1);
+        VNCCollectTextViews(sub, out, depth + 1);
     }
 }
 
+// 取一个 view 的「可读文字」（label 的 text，或 accessibilityLabel）
+static NSString *VNCTextOfView(UIView *v) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (t.length) return t;
+    }
+    if (v.accessibilityLabel.length) return v.accessibilityLabel;
+    if (v.accessibilityValue.length) return v.accessibilityValue;
+    return nil;
+}
+
 // 在 label 右边叠加一个小标记（✅/❌），或更新已有标记
-static void VNCAddMarkForLabel(UILabel *label, BOOL ok) {
-    if (!label || !label.superview) return;
-    NSString *key = [NSString stringWithFormat:@"%p", label];
+static void VNCAddMarkForLabel(UIView *label, BOOL ok) {
+    if (!label) return;
     // 已有标记 → 只更新文字
     for (UIView *v in gOverlayViews) {
         if (v.tag == (NSInteger)(uintptr_t)label) {
@@ -433,17 +451,26 @@ static void VNCAddMarkForLabel(UILabel *label, BOOL ok) {
         }
     }
     @try {
-        CGRect lb = [label convertRect:label.bounds toView:label.superview];
-        CGFloat size = 16;
+        // ★ 挂到 window 上（而不是 label.superview）：SwiftUI 的 view 可能在
+        //   裁剪层/图形层里，加到它父视图会被裁掉；window 层级一定在最上
+        UIWindow *win = nil;
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (!w.hidden && w.isKeyWindow) { win = w; break; }
+        }
+        if (!win) return;
+        CGRect lb = [label convertRect:label.bounds toView:win];
+        if (lb.size.width <= 1 || lb.size.height <= 1) return;
+        CGFloat size = 18;
         UILabel *mark = [[UILabel alloc] initWithFrame:
-                         CGRectMake(CGRectGetMaxX(lb) + 4,
+                         CGRectMake(CGRectGetMaxX(lb) + 6,
                                     CGRectGetMidY(lb) - size / 2, size, size)];
         mark.text = ok ? @"✅" : @"❌";
-        mark.font = [UIFont systemFontOfSize:14];
+        mark.font = [UIFont systemFontOfSize:15];
         mark.textAlignment = NSTextAlignmentCenter;
         mark.backgroundColor = [UIColor clearColor];
+        mark.userInteractionEnabled = NO;
         mark.tag = (NSInteger)(uintptr_t)label;
-        [label.superview addSubview:mark];
+        [win addSubview:mark];
         [gOverlayViews addObject:mark];
     } @catch (NSException *e) {}
 }
@@ -529,38 +556,52 @@ static BOOL VNCHostLooksValid(NSString *host) {
 // 刷新所有标记：根据 aliasName -> host 的映射，给对应 label 打 ✅/❌
 static void VNCRefreshMarks(void) {
     @try {
-        // ★ 清理：父视图已消失的标记（列表滚动/刷新后会残留）
+        // ★ 清理：对应的 label view 已不在屏幕上（滚动/复用）的标记要删掉
         if (gOverlayViews.count > 0) {
             NSMutableArray *dead = [NSMutableArray array];
             for (UIView *v in gOverlayViews) {
-                if (!v.superview || v.hidden) [dead addObject:v];
+                if (!v.superview || v.hidden) { [dead addObject:v]; continue; }
+                UIView *owner = (UIView *)(uintptr_t)v.tag;
+                if (!owner || owner.window == nil) [dead addObject:v];
             }
             for (UIView *v in dead) { [v removeFromSuperview]; [gOverlayViews removeObject:v]; }
         }
         if (!gServers || gServers.count == 0) return;
-        // 收集所有 label
+        // 收集所有「文字 view」（SwiftUI 的 Text 不在 UILabel 里，用 accessibility）
         NSMutableArray *labels = [NSMutableArray array];
         for (UIWindow *w in [UIApplication sharedApplication].windows) {
             if (!w || w.hidden) continue;
-            VNCCollectLabels(w, labels, 0);
+            VNCCollectTextViews(w, labels, 0);
         }
-        // ★ 诊断：首次刷新时把扫到的 label 文字打出来（帮助确认 aliasName 是否匹配）
+        // 去重（同一 view 可能既是 UILabel 又有 accessibility）
+        NSMutableArray *uniq = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+        for (UIView *v in labels) {
+            NSString *k = [NSString stringWithFormat:@"%p", v];
+            if ([seen containsObject:k]) continue;
+            [seen addObject:k];
+            [uniq addObject:v];
+        }
+        labels = uniq;
+
+        // ★ 诊断：首次刷新时把扫到的文字打出来
         static BOOL logged = NO;
         if (!logged && labels.count > 0) {
             logged = YES;
             NSMutableArray *ts = [NSMutableArray array];
-            for (UILabel *lb in labels) {
-                if (lb.text.length > 0 && lb.text.length < 40) [ts addObject:lb.text];
+            for (UIView *lb in labels) {
+                NSString *t = VNCTextOfView(lb);
+                if (t.length > 0 && t.length < 40) [ts addObject:t];
             }
-            VNCLog(@"labels(%lu): %@", (unsigned long)ts.count,
+            VNCLog(@"textviews(%lu): %@", (unsigned long)ts.count,
                    [ts componentsJoinedByString:@" | "]);
             NSMutableArray *an = [NSMutableArray array];
             for (VNCServer *sv in gServers) if (sv.aliasName.length) [an addObject:sv.aliasName];
             VNCLog(@"server aliasNames(%lu): %@", (unsigned long)an.count,
                    [an componentsJoinedByString:@" | "]);
         }
-        for (UILabel *lb in labels) {
-            NSString *text = lb.text;
+        for (UIView *lb in labels) {
+            NSString *text = VNCTextOfView(lb);
             if (text.length == 0) continue;
             // 找匹配 aliasName 的服务器
             BOOL matched = NO;
