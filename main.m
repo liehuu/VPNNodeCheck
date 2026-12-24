@@ -1,10 +1,11 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
-#import <CoreData/CoreData.h>
+#import <sqlite3.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <strings.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <sys/socket.h>
@@ -102,26 +103,54 @@ static NSString *VNCInitLogPath(void) {
 @implementation VNCServer
 @end
 
-static NSManagedObjectContext *gCtx = nil;
+// ★★ 1.0.2：CoreData 模型版本不匹配（NSCocoaErrorDomain 134100）→ 改为 sqlite3 直查
+//   App 的 ServersModel.sqlite 是 CoreData 格式（表名 ZVPNMAX...，列名 ZHOST 等），
+//   用 sqlite3 C API 直接 SELECT 绕开模型版本问题。
 
-static NSManagedObjectContext *VNCGetContext(void) {
-    if (gCtx) return gCtx;
+// 找一个列名（CoreData 列名大写、前缀 Z；实体前缀不确定）
+static NSString *VNCSQLiteFindColumn(sqlite3 *db, const char *table,
+                                    const char *wantedUpper) {
+    NSString *found = nil;
+    NSString *q = [NSString stringWithFormat:
+        @"SELECT name FROM PRAGMA_TABLE_INFO('%s')", table];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *nm = (const char *)sqlite3_column_text(st, 0);
+            if (nm && strcasecmp(nm, wantedUpper) == 0) {
+                found = [NSString stringWithUTF8String:nm];
+                break;
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    return found;
+}
+
+static void VNCLogTables(sqlite3 *db) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT name FROM sqlite_master WHERE type='table'", -1, &st, NULL) != SQLITE_OK)
+        return;
+    NSMutableArray *ts = [NSMutableArray array];
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *nm = (const char *)sqlite3_column_text(st, 0);
+        if (nm) [ts addObject:[NSString stringWithUTF8String:nm]];
+    }
+    sqlite3_finalize(st);
+    VNCLog(@"sqlite tables: %@", [ts componentsJoinedByString:@" | "]);
+}
+
+static NSArray<VNCServer *> *VNCReadServers(void) {
+    NSMutableArray *out = [NSMutableArray array];
     @try {
-        NSBundle *main = [NSBundle mainBundle];
-        NSURL *modelURL = [main URLForResource:@"ServersModel" withExtension:@"momd"];
-        if (!modelURL) {
-            modelURL = [main URLForResource:@"ServersModel" withExtension:@"mom"];
-        }
-        NSManagedObjectModel *model =
-            modelURL ? [[NSManagedObjectModel alloc] initWithContentsOfURL:modelURL] : nil;
-        if (!model) {
-            VNCLog(@"ServersModel.momd not found in bundle");
-            return nil;
-        }
+        // 找 sqlite 路径
         NSString *sqlitePath = nil;
-        NSArray *dirs = NSSearchPathForDirectoriesInDomains(
-            NSApplicationSupportDirectory, NSUserDomainMask, YES);
-        if (dirs.count) {
+        for (NSNumber *nd in @[@(NSApplicationSupportDirectory),
+                               @(NSDocumentDirectory)]) {
+            NSArray *dirs = NSSearchPathForDirectoriesInDomains(
+                (NSSearchPathDirectory)[nd integerValue], NSUserDomainMask, YES);
+            if (!dirs.count) continue;
             NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
             for (NSString *rel in e) {
                 if ([rel hasSuffix:@"ServersModel.sqlite"]) {
@@ -129,67 +158,86 @@ static NSManagedObjectContext *VNCGetContext(void) {
                     break;
                 }
             }
-        }
-        if (!sqlitePath) {
-            dirs = NSSearchPathForDirectoriesInDomains(
-                NSDocumentDirectory, NSUserDomainMask, YES);
-            if (dirs.count) {
-                NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
-                for (NSString *rel in e) {
-                    if ([rel hasSuffix:@"ServersModel.sqlite"]) {
-                        sqlitePath = [dirs[0] stringByAppendingPathComponent:rel];
-                        break;
-                    }
-                }
-            }
+            if (sqlitePath) break;
         }
         VNCLog(@"sqlite path: %@", sqlitePath ?: @"(nil)");
-        if (!sqlitePath) return nil;
-        NSPersistentStoreCoordinator *coord =
-            [[NSPersistentStoreCoordinator alloc] initWithManagedObjectModel:model];
-        NSError *err = nil;
-        [coord addPersistentStoreWithType:NSSQLiteStoreType
-                            configuration:nil
-                                      URL:[NSURL fileURLWithPath:sqlitePath]
-                                  options:nil
-                                    error:&err];
-        if (err) { VNCLog(@"store err: %@", err); return nil; }
-        gCtx = [[NSManagedObjectContext alloc]
-                  initWithConcurrencyType:NSMainQueueConcurrencyType];
-        gCtx.persistentStoreCoordinator = coord;
-    } @catch (NSException *e) {
-        VNCLog(@"ctx exception: %@", e);
-    }
-    return gCtx;
-}
+        if (!sqlitePath) return out;
 
-static NSArray<VNCServer *> *VNCReadServers(void) {
-    NSMutableArray *out = [NSMutableArray array];
-    @try {
-        NSManagedObjectContext *ctx = VNCGetContext();
-        if (!ctx) return out;
-        NSFetchRequest *req = [NSFetchRequest fetchRequestWithEntityName:@"VpnServerEntity"];
-        NSError *err = nil;
-        NSArray *objs = [ctx executeFetchRequest:req error:&err];
-        if (err) { VNCLog(@"fetch err: %@", err); return out; }
-        for (NSManagedObject *mo in objs) {
-            VNCServer *s = [VNCServer new];
-            id h = [mo valueForKey:@"host"];
-            s.host = [h isKindOfClass:[NSString class]] ? h : @"";
-            id port = [mo valueForKey:@"port"];
-            s.port = [port isKindOfClass:[NSNumber class]] ? [port integerValue] : 0;
-            id cn = [mo valueForKey:@"clusterName"];
-            s.clusterName = [cn isKindOfClass:[NSString class]] ? cn : @"";
-            id delay = [mo valueForKey:@"delay"];
-            s.delay = [delay isKindOfClass:[NSNumber class]] ? [delay doubleValue] : -1;
-            id vip = [mo valueForKey:@"isVIPServer"];
-            s.isVIP = [vip isKindOfClass:[NSNumber class]] ? [vip boolValue] : NO;
-            id cc = [mo valueForKey:@"countryCode"];
-            s.countryCode = [cc isKindOfClass:[NSString class]] ? cc : @"";
-            id an = [mo valueForKey:@"aliasName"];
-            s.aliasName = [an isKindOfClass:[NSString class]] ? an : @"";
-            if (s.host.length) [out addObject:s];
+        sqlite3 *db = NULL;
+        if (sqlite3_open_v2(sqlitePath.UTF8String, &db,
+                            SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+            VNCLog(@"sqlite open failed: %s", db ? sqlite3_errmsg(db) : "?");
+            if (db) sqlite3_close(db);
+            return out;
         }
+        VNCLogTables(db);
+
+        // 找 VpnServerEntity 对应的表（CoreData 表名 = Z前缀 + 大写实体名）
+        NSString *table = nil;
+        {
+            sqlite3_stmt *st = NULL;
+            if (sqlite3_prepare_v2(db,
+                  "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z%%'",
+                  -1, &st, NULL) == SQLITE_OK) {
+                while (sqlite3_step(st) == SQLITE_ROW) {
+                    const char *nm = (const char *)sqlite3_column_text(st, 0);
+                    if (!nm) continue;
+                    NSString *n = [NSString stringWithUTF8String:nm];
+                    if ([n.uppercaseString containsString:@"VPNSERVER"]) { table = n; break; }
+                    if ([n.uppercaseString containsString:@"SERVER"] && !table) table = n;
+                }
+                sqlite3_finalize(st);
+            }
+        }
+        if (!table) { VNCLog(@"no server table found"); sqlite3_close(db); return out; }
+        VNCLog(@"table: %@", table);
+
+        // 找需要的列
+        NSString *cHost = VNCSQLiteFindColumn(db, table.UTF8String, "ZHOST");
+        NSString *cPort = VNCSQLiteFindColumn(db, table.UTF8String, "ZPORT");
+        NSString *cCluster = VNCSQLiteFindColumn(db, table.UTF8String, "ZCLUSTERNAME");
+        NSString *cDelay = VNCSQLiteFindColumn(db, table.UTF8String, "ZDELAY");
+        NSString *cVIP = VNCSQLiteFindColumn(db, table.UTF8String, "ZISVIPSERVER");
+        NSString *cCountry = VNCSQLiteFindColumn(db, table.UTF8String, "ZCOUNTRYCODE");
+        NSString *cAlias = VNCSQLiteFindColumn(db, table.UTF8String, "ZALIASNAME");
+        VNCLog(@"cols: host=%@ port=%@ cluster=%@ delay=%@ vip=%@ alias=%@",
+               cHost, cPort, cCluster, cDelay, cVIP, cAlias);
+
+        NSMutableString *q = [NSMutableString stringWithFormat:@"SELECT "];
+        NSMutableArray *cols = [NSMutableArray array];
+        for (NSString *c in @[cHost ?: @"", cPort ?: @"", cCluster ?: @"",
+                              cDelay ?: @"", cVIP ?: @"", cCountry ?: @"",
+                              cAlias ?: @""]) {
+            if (c.length) [cols addObject:c];
+        }
+        if (cols.count == 0) { sqlite3_close(db); return out; }
+        [q appendString:[cols componentsJoinedByString:@","]];
+        [q appendFormat:@" FROM %@", table];
+
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) != SQLITE_OK) {
+            VNCLog(@"prepare err: %s", sqlite3_errmsg(db));
+            sqlite3_close(db);
+            return out;
+        }
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            VNCServer *sv = [VNCServer new];
+            int i = 0;
+            if (cHost) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.host = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cPort) { sv.port = sqlite3_column_int64(st, i++); }
+            if (cCluster) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.clusterName = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cDelay) { sv.delay = sqlite3_column_double(st, i++); }
+            if (cVIP) { sv.isVIP = sqlite3_column_int(st, i++) != 0; }
+            if (cCountry) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.countryCode = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cAlias) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.aliasName = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (sv.host.length) [out addObject:sv];
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(db);
         VNCLog(@"servers loaded: %lu", (unsigned long)out.count);
     } @catch (NSException *e) {
         VNCLog(@"read servers exception: %@", e);
