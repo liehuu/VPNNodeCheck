@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <CoreData/CoreData.h>
+#import <NetworkExtension/NetworkExtension.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <string.h>
@@ -236,11 +237,62 @@ static BOOL VNCTCPProbe(NSString *host, NSInteger port, int timeoutSec) {
 }
 
 // ============================================================================
+// 2.5) 读系统 VPN 配置：App 用 NEVPNManager + NEVPNProtocolIKEv2 装个人 VPN
+//      连上后 设置->VPN->个人VPN 能看到该配置，serverAddress 就是当前节点 host
+//      → 这是「真连通」节点的直接证据
+// ============================================================================
+static void VNCOnActiveVPNHost(NSString *host);
+
+static NSString *VNCReadActiveVPNHost(void) {
+    @try {
+        NEVPNManager *mgr = [NEVPNManager sharedManager];
+        if (!mgr) return nil;
+        [mgr loadFromPreferencesWithCompletionHandler:^(NSError *err) {
+            if (err) { VNCLog(@"NEVPNManager load err: %@", err); return; }
+            id proto = mgr.protocolConfiguration;
+            if (!proto) {
+                VNCLog(@"NEVPNManager: no protocolConfiguration (no profile installed)");
+                return;
+            }
+            NSString *sr = nil;
+            @try { sr = [proto valueForKey:@"serverAddress"]; } @catch (NSException *e) {}
+            VNCLog(@"NEVPNManager: proto=%@ serverAddress=%@ enabled=%d status=%ld",
+                   NSStringFromClass([proto class]), sr ?: @"(nil)",
+                   (int)mgr.enabled,
+                   (long)[[NEVPNManager sharedManager].connection status]);
+            if (sr.length) VNCOnActiveVPNHost(sr);
+        }];
+    } @catch (NSException *e) {
+        VNCLog(@"readActiveVPNHost exception: %@", e);
+    }
+    return nil;
+}
+
+// ============================================================================
 // 3) 探测结果表 + 后台探测
+// ============================================================================
+// 系统 VPN 当前的 host（NEVPNManager.serverAddress 读到的）
+static NSString *gActiveVPNHost = nil;
+
 // ============================================================================
 static NSMutableArray<VNCServer *> *gServers = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
 static BOOL gProbing = NO;
+
+static void VNCOnActiveVPNHost(NSString *host) {
+    if (host.length == 0) return;
+    @try {
+        gActiveVPNHost = host;
+        // 把该 host 标成「真连通」（系统 VPN 当前连着的就是这个）
+        VNCLog(@"system VPN active host: %@", host);
+        // 在结果表里标 ok（若该 host 在列表里）
+        @synchronized (gProbeResults) {
+            if (!gProbeResults) gProbeResults = [NSMutableDictionary dictionary];
+            gProbeResults[host] = @YES;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
+    } @catch (NSException *e) {}
+}
 
 static void VNCUpdateBar(void);
 
@@ -365,6 +417,18 @@ static void VNCInit(void) {
                    s.host, (long)s.port, s.clusterName, s.delay, (int)s.isVIP);
         }
 
+        // 监听系统 VPN 状态变化（App 连接 IKEv2 时会有）
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NEVPNStatusDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            @try {
+                VNCLog(@"NEVPNStatusDidChange notification");
+                VNCReadActiveVPNHost();
+            } @catch (NSException *e) {}
+        }];
+
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             for (UIWindow *w in [UIApplication sharedApplication].windows) {
@@ -372,6 +436,7 @@ static void VNCInit(void) {
             }
             VNCUpdateBar();
             VNCRunProbes();
+            VNCReadActiveVPNHost();
         });
 
         VNCLog(@"init done");
