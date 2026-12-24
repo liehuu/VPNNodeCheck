@@ -4,6 +4,7 @@
 #import <NetworkExtension/NetworkExtension.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <string.h>
 #import <strings.h>
 #import <stdio.h>
@@ -558,17 +559,31 @@ static void VNCScanAccessibility(id node, int depth);
 // SwiftUI 的文字通过 UIAccessibilityContainer 协议方法暴露：
 //   accessibilityElementCount / accessibilityElementAtIndex:
 // 必须用协议方法拿，accessibilityElements 属性可能返回 nil
-static void VNCScanContainer(UIAccessibilityContainer *c, int depth) {
+// ★ UIAccessibilityContainer 是私有协议（SDK 里没有这个类型）→ 用 id + 动态分派
+static void VNCScanContainer(id c, int depth) {
     if (!c || depth > 30) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-method-access"
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
     @try {
-        NSInteger n = [c accessibilityElementCount];
+        NSInteger n = 0;
+        SEL selCount = NSSelectorFromString(@"accessibilityElementCount");
+        if ([c respondsToSelector:selCount]) {
+            n = ((NSInteger (*)(id, SEL))objc_msgSend)(c, selCount);
+        }
+        SEL selAt = NSSelectorFromString(@"accessibilityElementAtIndex:");
         for (NSInteger i = 0; i < n; i++) {
             id el = nil;
-            @try { el = [c accessibilityElementAtIndex:i]; } @catch (NSException *e) {}
+            if ([c respondsToSelector:selAt]) {
+                @try {
+                    el = ((__unsafe_unretained id (*)(id, SEL, NSInteger))objc_msgSend)(c, selAt, i);
+                } @catch (NSException *e) {}
+            }
             if (!el) continue;
             VNCScanAccessibility(el, depth + 1);
         }
     } @catch (NSException *e) {}
+#pragma clang diagnostic pop
 }
 
 static void VNCScanViewTree(UIView *root, int depth) {
@@ -580,7 +595,7 @@ static void VNCScanViewTree(UIView *root, int depth) {
     // 协议方法（SwiftUI 主要走这条路）
     @try {
         if ([root respondsToSelector:@selector(accessibilityElementCount)]) {
-            VNCScanContainer((UIAccessibilityContainer *)root, depth);
+            VNCScanContainer(root, depth);
         }
     } @catch (NSException *e) {}
     if ([root isKindOfClass:[UILabel class]]) {
