@@ -103,6 +103,34 @@ static NSString *VNCInitLogPath(void) {
 @implementation VNCServer
 @end
 
+// ★ 解密 ZHOST：App 在模型里给 host 属性指定了 CryptoStringTransformer
+//   （NSValueTransformer），它注册在 NSValueTransformer 表里，运行期能取到，
+//   调 reverseTransformedValue: 就是解密。
+//   sqlite 里读出来的是「密文转 UTF8 的乱码」，真正的值要用 NSData 传进去。
+static id VNCDecryptHost(NSData *cipherData) {
+    if (!cipherData) return nil;
+    @try {
+        static Class gT = Nil;
+        static BOOL tried = NO;
+        if (!tried) {
+            tried = YES;
+            gT = [NSValueTransformer valueTransformerForName:@"CryptoStringTransformer"].class;
+            VNCLog(@"CryptoStringTransformer: %@", gT ? NSStringFromClass(gT) : @"(not found)");
+        }
+        if (!gT) return nil;
+        id t = [NSValueTransformer valueTransformerForName:@"CryptoStringTransformer"];
+        if (![t respondsToSelector:@selector(reverseTransformedValue:)]) return nil;
+        id out = [t reverseTransformedValue:cipherData];
+        if ([out isKindOfClass:[NSString class]]) return out;
+        if ([out isKindOfClass:[NSData class]]) {
+            return [[NSString alloc] initWithData:(NSData *)out encoding:NSUTF8StringEncoding];
+        }
+    } @catch (NSException *e) {
+        VNCLog(@"decrypt host exception: %@", e);
+    }
+    return nil;
+}
+
 // ★★ 1.0.2：CoreData 模型版本不匹配（NSCocoaErrorDomain 134100）→ 改为 sqlite3 直查
 //   App 的 ServersModel.sqlite 是 CoreData 格式（表名 ZVPNMAX...，列名 ZHOST 等），
 //   用 sqlite3 C API 直接 SELECT 绕开模型版本问题。
@@ -214,12 +242,13 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
         NSString *cVIP = VNCSQLiteFindColumn(db, table.UTF8String, "ZISVIPSERVER");
         NSString *cCountry = VNCSQLiteFindColumn(db, table.UTF8String, "ZCOUNTRYCODE");
         NSString *cAlias = VNCSQLiteFindColumn(db, table.UTF8String, "ZALIASNAME");
-        VNCLog(@"cols: host=%@ port=%@ cluster=%@ delay=%@ vip=%@ alias=%@",
-               cHost, cPort, cCluster, cDelay, cVIP, cAlias);
+        NSString *cPK = VNCSQLiteFindColumn(db, table.UTF8String, "Z_PK");
+        VNCLog(@"cols: host=%@ cluster=%@ delay=%@ alias=%@ pk=%@",
+               cHost, cCluster, cDelay, cAlias, cPK);
 
         NSMutableString *q = [NSMutableString stringWithFormat:@"SELECT "];
         NSMutableArray *cols = [NSMutableArray array];
-        for (NSString *c in @[cHost ?: @"", cPort ?: @"", cCluster ?: @"",
+        for (NSString *c in @[cPK ?: @"", cHost ?: @"", cPort ?: @"", cCluster ?: @"",
                               cDelay ?: @"", cVIP ?: @"", cCountry ?: @"",
                               cAlias ?: @""]) {
             if (c.length) [cols addObject:c];
@@ -234,11 +263,30 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
             sqlite3_close(db);
             return out;
         }
+        NSMutableDictionary<NSNumber *, VNCServer *> *byPK = [NSMutableDictionary dictionary];
         while (sqlite3_step(st) == SQLITE_ROW) {
             VNCServer *sv = [VNCServer new];
             int i = 0;
-            if (cHost) { const char *t = (const char *)sqlite3_column_text(st, i++);
-                sv.host = t ? [NSString stringWithUTF8String:t] : @""; }
+            NSInteger pk = 0;
+            if (cPK) { pk = (NSInteger)sqlite3_column_int64(st, i++); }
+            if (cHost) {
+                // ★ ZHOST 是 CryptoStringTransformer 加密的 → 用 blob 取原始字节解密
+                int bytes = sqlite3_column_bytes(st, i);
+                const void *blob = sqlite3_column_blob(st, i);
+                i++;
+                NSData *raw = (blob && bytes > 0) ? [NSData dataWithBytes:blob length:bytes] : nil;
+                NSString *dec = nil;
+                @try { dec = [VNCDecryptHost(raw) copy]; } @catch (NSException *e) {}
+                if (dec.length) {
+                    sv.host = dec;
+                    if (raw) VNCLog(@"host decrypted: %@ (%lu bytes)", dec, (unsigned long)raw.length);
+                } else {
+                    // 解密失败：退回旧的 text 读法（乱码），保持现有逻辑不崩
+                    const char *t = (const char *)sqlite3_column_text(st, i - 1);
+                    sv.host = (t && strlen(t)) ? [NSString stringWithUTF8String:t] : @"";
+                    if (raw) VNCLog(@"host decrypt FAILED (%lu bytes)", (unsigned long)raw.length);
+                }
+            }
             if (cPort) { sv.port = sqlite3_column_int64(st, i++); }
             if (cCluster) { const char *t = (const char *)sqlite3_column_text(st, i++);
                 sv.clusterName = t ? [NSString stringWithUTF8String:t] : @""; }
@@ -249,8 +297,76 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
             if (cAlias) { const char *t = (const char *)sqlite3_column_text(st, i++);
                 sv.aliasName = t ? [NSString stringWithUTF8String:t] : @""; }
             if (sv.host.length) [out addObject:sv];
+            if (pk) byPK[@(pk)] = sv;
         }
         sqlite3_finalize(st);
+
+        // ★ 端口在 ZVPNSERVICEENTITY（ZPORTS 数组 + ZSERVER 外键）
+        {
+            NSString *svcTable = nil;
+            sqlite3_stmt *st2 = NULL;
+            if (sqlite3_prepare_v2(db,
+                  "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z%'",
+                  -1, &st2, NULL) == SQLITE_OK) {
+                while (sqlite3_step(st2) == SQLITE_ROW) {
+                    const char *nm = (const char *)sqlite3_column_text(st2, 0);
+                    if (!nm) continue;
+                    NSString *n = [NSString stringWithUTF8String:nm];
+                    if ([n.uppercaseString containsString:@"VPNSERVICE"]) { svcTable = n; break; }
+                }
+                sqlite3_finalize(st2);
+            }
+            VNCLog(@"service table: %@", svcTable ?: @"(none)");
+            if (svcTable) {
+                VNCLogAllColumns(db, svcTable);
+                NSString *cPorts = VNCSQLiteFindColumn(db, svcTable.UTF8String, "ZPORTS");
+                NSString *cFK = nil;
+                for (NSString *cand in @[@"ZSERVER", @"ZSERVERS", @"ZVPNSERVER"]) {
+                    cFK = VNCSQLiteFindColumn(db, svcTable.UTF8String, cand.UTF8String);
+                    if (cFK) break;
+                }
+                VNCLog(@"svc cols: ports=%@ fk=%@", cPorts, cFK);
+                if (cPorts && cFK) {
+                    NSString *qs = [NSString stringWithFormat:@"SELECT %@,%@ FROM %@", cFK, cPorts, svcTable];
+                    sqlite3_stmt *st3 = NULL;
+                    if (sqlite3_prepare_v2(db, qs.UTF8String, -1, &st3, NULL) == SQLITE_OK) {
+                        int once = 0;
+                        while (sqlite3_step(st3) == SQLITE_ROW) {
+                            NSInteger fk = (NSInteger)sqlite3_column_int64(st3, 0);
+                            int bytes = sqlite3_column_bytes(st3, 1);
+                            const void *blob = sqlite3_column_blob(st3, 1);
+                            if (bytes <= 0 || !blob) continue;
+                            NSData *raw = [NSData dataWithBytes:blob length:bytes];
+                            if (once < 2) {
+                                once++;
+                                VNCLog(@"ports raw(%lu bytes) head=%@", (unsigned long)bytes,
+                                       [raw subdataWithRange:NSMakeRange(0, MIN((NSUInteger)24, (NSUInteger)bytes))]);
+                            }
+                            NSArray *arr = nil;
+                            @try {
+                                id un = [NSKeyedUnarchiver unarchiveObjectWithData:raw];
+                                if ([un isKindOfClass:[NSArray class]]) arr = (NSArray *)un;
+                            } @catch (NSException *e) {}
+                            if (!arr) {
+                                @try {
+                                    id pl = [NSPropertyListSerialization propertyListWithData:raw
+                                              options:NSPropertyListImmutable format:NULL error:NULL];
+                                    if ([pl isKindOfClass:[NSArray class]]) arr = (NSArray *)pl;
+                                } @catch (NSException *e) {}
+                            }
+                            if (arr.count > 0) {
+                                id first = arr.firstObject;
+                                if ([first isKindOfClass:[NSNumber class]]) {
+                                    VNCServer *sv = byPK[@(fk)];
+                                    if (sv) sv.port = [first integerValue];
+                                }
+                            }
+                        }
+                        sqlite3_finalize(st3);
+                    }
+                }
+            }
+        }
         sqlite3_close(db);
         VNCLog(@"servers loaded: %lu", (unsigned long)out.count);
     } @catch (NSException *e) {
@@ -439,12 +555,34 @@ static void VNCAddItem(id obj, CGRect frame, NSString *text, BOOL isView) {
 
 static void VNCScanAccessibility(id node, int depth);
 
+// SwiftUI 的文字通过 UIAccessibilityContainer 协议方法暴露：
+//   accessibilityElementCount / accessibilityElementAtIndex:
+// 必须用协议方法拿，accessibilityElements 属性可能返回 nil
+static void VNCScanContainer(UIAccessibilityContainer *c, int depth) {
+    if (!c || depth > 30) return;
+    @try {
+        NSInteger n = [c accessibilityElementCount];
+        for (NSInteger i = 0; i < n; i++) {
+            id el = nil;
+            @try { el = [c accessibilityElementAtIndex:i]; } @catch (NSException *e) {}
+            if (!el) continue;
+            VNCScanAccessibility(el, depth + 1);
+        }
+    } @catch (NSException *e) {}
+}
+
 static void VNCScanViewTree(UIView *root, int depth) {
     if (!root || depth > 40) return;
     // 每个 view 也可能有 accessibilityElements（SwiftUI 宿主视图就是这样暴露文字的）
     id axEls = nil;
     @try { axEls = [root accessibilityElements]; } @catch (NSException *e) {}
     if (axEls) VNCScanAccessibility(axEls, depth);
+    // 协议方法（SwiftUI 主要走这条路）
+    @try {
+        if ([root respondsToSelector:@selector(accessibilityElementCount)]) {
+            VNCScanContainer((UIAccessibilityContainer *)root, depth);
+        }
+    } @catch (NSException *e) {}
     if ([root isKindOfClass:[UILabel class]]) {
         UILabel *lb = (UILabel *)root;
         if (lb.text.length) {
@@ -631,17 +769,19 @@ static void VNCRefreshMarks(void) {
         // 当前 banner 文字（我自己的 UI，不能当成服务器名）
         NSString *bannerText = gBarLabel ? gBarLabel.text : nil;
 
-        // 首次诊断输出
-        static BOOL logged = NO;
-        if (!logged && gTextItems.count > 0) {
-            logged = YES;
+        // 诊断：内容变化时打（不只打一次 —— 列表页打开后才会出现服务器文字）
+        static NSString *lastDiag = nil;
+        {
             NSMutableArray *ts = [NSMutableArray array];
             for (NSValue *v in gTextItems) {
                 VNCTextItem *it = (VNCTextItem *)v.pointerValue;
                 if (it->text.length && it->text.length < 40) [ts addObject:it->text];
             }
-            VNCLog(@"textitems(%lu): %@", (unsigned long)ts.count,
-                   [ts componentsJoinedByString:@" | "]);
+            NSString *diag = [ts componentsJoinedByString:@" | "];
+            if (diag.length && ![diag isEqualToString:lastDiag]) {
+                lastDiag = diag;
+                VNCLog(@"textitems(%lu): %@", (unsigned long)ts.count, diag);
+            }
         }
 
         NSMutableArray *wanted = [NSMutableArray array];
