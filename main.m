@@ -97,6 +97,7 @@ static NSString *VNCInitLogPath(void) {
 @property (nonatomic, assign) double delay;
 @property (nonatomic, assign) BOOL isVIP;
 @property (nonatomic, copy) NSString *countryCode;
+@property (nonatomic, copy) NSString *aliasName;
 @end
 @implementation VNCServer
 @end
@@ -185,6 +186,8 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
             s.isVIP = [vip isKindOfClass:[NSNumber class]] ? [vip boolValue] : NO;
             id cc = [mo valueForKey:@"countryCode"];
             s.countryCode = [cc isKindOfClass:[NSString class]] ? cc : @"";
+            id an = [mo valueForKey:@"aliasName"];
+            s.aliasName = [an isKindOfClass:[NSString class]] ? an : @"";
             if (s.host.length) [out addObject:s];
         }
         VNCLog(@"servers loaded: %lu", (unsigned long)out.count);
@@ -336,6 +339,117 @@ static void VNCRunProbes(void) {
 }
 
 // ============================================================================
+// 3.5) 在服务器列表 UI 上叠加 ✅/❌ 标记
+//      App 的列表是 SwiftUI，行文本用 UILabel 承载（aliasName 如 "US - 洛杉矶"）
+//      → 遍历 window 的视图树，找到文字匹配 aliasName 的 label，
+//        在它右侧叠加一个标记
+// ============================================================================
+static NSMutableArray<UIView *> *gOverlayViews = nil;
+
+// 遍历视图树（含 layer subviews），找 UILabel 且文字匹配 aliasName
+static void VNCCollectLabels(UIView *root, NSMutableArray *out, int depth) {
+    if (!root || depth > 30) return;
+    if ([root isKindOfClass:[UILabel class]]) {
+        [out addObject:root];
+    }
+    for (UIView *sub in root.subviews) {
+        VNCCollectLabels(sub, out, depth + 1);
+    }
+}
+
+// 在 label 右边叠加一个小标记（✅/❌），或更新已有标记
+static void VNCAddMarkForLabel(UILabel *label, BOOL ok) {
+    if (!label || !label.superview) return;
+    NSString *key = [NSString stringWithFormat:@"%p", label];
+    // 已有标记 → 只更新文字
+    for (UIView *v in gOverlayViews) {
+        if (v.tag == (NSInteger)(uintptr_t)label) {
+            if ([v isKindOfClass:[UILabel class]]) {
+                ((UILabel *)v).text = ok ? @"✅" : @"❌";
+            }
+            return;
+        }
+    }
+    @try {
+        CGRect lb = [label convertRect:label.bounds toView:label.superview];
+        CGFloat size = 16;
+        UILabel *mark = [[UILabel alloc] initWithFrame:
+                         CGRectMake(CGRectGetMaxX(lb) + 4,
+                                    CGRectGetMidY(lb) - size / 2, size, size)];
+        mark.text = ok ? @"✅" : @"❌";
+        mark.font = [UIFont systemFontOfSize:14];
+        mark.textAlignment = NSTextAlignmentCenter;
+        mark.backgroundColor = [UIColor clearColor];
+        mark.tag = (NSInteger)(uintptr_t)label;
+        [label.superview addSubview:mark];
+        [gOverlayViews addObject:mark];
+    } @catch (NSException *e) {}
+}
+
+// 刷新所有标记：根据 aliasName -> host 的映射，给对应 label 打 ✅/❌
+static void VNCRefreshMarks(void) {
+    @try {
+        // ★ 清理：父视图已消失的标记（列表滚动/刷新后会残留）
+        if (gOverlayViews.count > 0) {
+            NSMutableArray *dead = [NSMutableArray array];
+            for (UIView *v in gOverlayViews) {
+                if (!v.superview || v.hidden) [dead addObject:v];
+            }
+            for (UIView *v in dead) { [v removeFromSuperview]; [gOverlayViews removeObject:v]; }
+        }
+        if (!gServers || gServers.count == 0) return;
+        // 收集所有 label
+        NSMutableArray *labels = [NSMutableArray array];
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (!w || w.hidden) continue;
+            VNCCollectLabels(w, labels, 0);
+        }
+        // ★ 诊断：首次刷新时把扫到的 label 文字打出来（帮助确认 aliasName 是否匹配）
+        static BOOL logged = NO;
+        if (!logged && labels.count > 0) {
+            logged = YES;
+            NSMutableArray *ts = [NSMutableArray array];
+            for (UILabel *lb in labels) {
+                if (lb.text.length > 0 && lb.text.length < 40) [ts addObject:lb.text];
+            }
+            VNCLog(@"labels(%lu): %@", (unsigned long)ts.count,
+                   [ts componentsJoinedByString:@" | "]);
+            NSMutableArray *an = [NSMutableArray array];
+            for (VNCServer *sv in gServers) if (sv.aliasName.length) [an addObject:sv.aliasName];
+            VNCLog(@"server aliasNames(%lu): %@", (unsigned long)an.count,
+                   [an componentsJoinedByString:@" | "]);
+        }
+        for (UILabel *lb in labels) {
+            NSString *text = lb.text;
+            if (text.length == 0) continue;
+            // 找匹配 aliasName 的服务器
+            BOOL matched = NO;
+            for (VNCServer *sv in gServers) {
+                if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) {
+                    BOOL ok = NO;
+                    @synchronized (gProbeResults) {
+                        NSNumber *v = gProbeResults[sv.host];
+                        ok = (v != nil && [v boolValue]);
+                    }
+                    VNCAddMarkForLabel(lb, ok);
+                    matched = YES;
+                    break;
+                }
+            }
+            if (!matched) {
+                // 这个 label 不再是服务器名（滚动复用）→ 移除它的标记
+                for (UIView *v in [gOverlayViews copy]) {
+                    if (v.tag == (NSInteger)(uintptr_t)lb) {
+                        [v removeFromSuperview];
+                        [gOverlayViews removeObject:v];
+                    }
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+}
+
+// ============================================================================
 // 4) 顶部浮层 UI
 // ============================================================================
 static UIView *gBar = nil;
@@ -396,6 +510,7 @@ static void VNCUpdateBar(void) {
             }
         }
         gBarLabel.text = txt;
+        VNCRefreshMarks();
     });
 }
 
@@ -409,6 +524,7 @@ static void VNCInit(void) {
         VNCLog(@"=== VPNNodeCheck LOADED (pid=%d) ===", getpid());
         VNCLog(@"log path: %@", gLogPath ?: @"(nil)");
         gProbeResults = [NSMutableDictionary dictionary];
+        gOverlayViews = [NSMutableArray array];
 
         gServers = [VNCReadServers mutableCopy] ?: [NSMutableArray array];
         VNCLog(@"servers=%lu", (unsigned long)gServers.count);
@@ -437,6 +553,10 @@ static void VNCInit(void) {
             VNCUpdateBar();
             VNCRunProbes();
             VNCReadActiveVPNHost();
+            // ★ 定时刷新标记：探测是异步的、列表滚动会换 label → 每 1.5 秒重定位
+            [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
+                VNCRefreshMarks();
+            }];
         });
 
         VNCLog(@"init done");
