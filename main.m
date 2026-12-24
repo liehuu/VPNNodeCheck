@@ -406,73 +406,125 @@ static void VNCRunProbes(void) {
 //      → 遍历 window 的视图树，找到文字匹配 aliasName 的 label，
 //        在它右侧叠加一个标记
 // ============================================================================
-static NSMutableArray<UIView *> *gOverlayViews = nil;
+static UIView *gBar = nil;
+static UILabel *gBarLabel = nil;
 
-// 遍历视图树（含 layer subviews），找 UILabel 且文字匹配 aliasName
-// ★ SwiftUI 的 Text 不是 UILabel（1.0.7 日志 labels(1) 只扫到 banner 自己）→
-//   扫所有 view 的 accessibilityLabel/Value（SwiftUI 会自动设），
-//   以及 UILabel.text；返回「文字 → view」的列表（用于定位 + 加标记）
-static void VNCCollectTextViews(UIView *root, NSMutableArray *out, int depth) {
+// ★ 扫描两类来源：
+//   A) 视图树：UILabel.text / view.accessibilityLabel（UIKit 普通控件）
+//   B) 辅助功能树：NSArray *els = window.accessibilityElements;
+//      SwiftUI 的文字在 UIAccessibilityElement（不是 UIView），只出现在这里
+//      每个元素有 accessibilityLabel / accessibilityFrame（屏幕坐标）
+typedef struct {
+    __unsafe_unretained id obj;      // UIView 或 UIAccessibilityElement
+    CGRect frame;                    // 屏幕坐标（window 坐标）
+    __unsafe_unretained NSString *text;
+    BOOL isView;
+} VNCTextItem;
+
+static NSMutableArray<NSValue *> *gTextItems = nil;  // 存 VNCTextItem 的指针
+static NSMutableArray *gTextKeep = nil;              // 持有 id，避免释放
+
+static void VNCAddItem(id obj, CGRect frame, NSString *text, BOOL isView) {
+    if (text.length == 0 || text.length > 80) return;
+    VNCTextItem *it = (VNCTextItem *)malloc(sizeof(VNCTextItem));
+    it->obj = obj;
+    it->frame = frame;
+    it->text = [text copy];
+    it->isView = isView;
+    NSValue *v = [NSValue valueWithPointer:it];
+    [gTextItems addObject:v];
+    if (gTextKeep) [gTextKeep addObject:obj];
+    if (gTextKeep) [gTextKeep addObject:it->text];
+}
+
+static void VNCScanAccessibility(id node, int depth);
+
+static void VNCScanViewTree(UIView *root, int depth) {
     if (!root || depth > 40) return;
+    // 每个 view 也可能有 accessibilityElements（SwiftUI 宿主视图就是这样暴露文字的）
+    id axEls = nil;
+    @try { axEls = [root accessibilityElements]; } @catch (NSException *e) {}
+    if (axEls) VNCScanAccessibility(axEls, depth);
     if ([root isKindOfClass:[UILabel class]]) {
         UILabel *lb = (UILabel *)root;
-        if (lb.text.length) [out addObject:lb];
+        if (lb.text.length) {
+            CGRect r = [lb convertRect:lb.bounds toView:nil];
+            VNCAddItem(lb, r, lb.text, YES);
+        }
     }
-    NSString *acc = root.accessibilityLabel;
-    if (acc.length) [out addObject:root];       // 可能是同一 view 两次，去重靠后面
-    NSString *accVal = root.accessibilityValue;
-    if (accVal.length) [out addObject:root];
-    for (UIView *sub in root.subviews) {
-        VNCCollectTextViews(sub, out, depth + 1);
+    if (root.accessibilityLabel.length) {
+        CGRect r = root.accessibilityFrame;
+        if (CGRectIsEmpty(r)) r = [root convertRect:root.bounds toView:nil];
+        VNCAddItem(root, r, root.accessibilityLabel, YES);
     }
+    for (UIView *sub in root.subviews) VNCScanViewTree(sub, depth + 1);
 }
 
-// 取一个 view 的「可读文字」（label 的 text，或 accessibilityLabel）
-static NSString *VNCTextOfView(UIView *v) {
-    if ([v isKindOfClass:[UILabel class]]) {
-        NSString *t = ((UILabel *)v).text;
-        if (t.length) return t;
-    }
-    if (v.accessibilityLabel.length) return v.accessibilityLabel;
-    if (v.accessibilityValue.length) return v.accessibilityValue;
-    return nil;
-}
-
-// 在 label 右边叠加一个小标记（✅/❌），或更新已有标记
-static void VNCAddMarkForLabel(UIView *label, BOOL ok) {
-    if (!label) return;
-    // 已有标记 → 只更新文字
-    for (UIView *v in gOverlayViews) {
-        if (v.tag == (NSInteger)(uintptr_t)label) {
-            if ([v isKindOfClass:[UILabel class]]) {
-                ((UILabel *)v).text = ok ? @"✅" : @"❌";
-            }
+static void VNCScanAccessibility(id node, int depth) {
+    if (!node || depth > 30) return;
+    @try {
+        if ([node isKindOfClass:[NSArray class]]) {
+            for (id c in (NSArray *)node) VNCScanAccessibility(c, depth + 1);
             return;
         }
-    }
-    @try {
-        // ★ 挂到 window 上（而不是 label.superview）：SwiftUI 的 view 可能在
-        //   裁剪层/图形层里，加到它父视图会被裁掉；window 层级一定在最上
-        UIWindow *win = nil;
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (!w.hidden && w.isKeyWindow) { win = w; break; }
+        // 跳过我自己加的 banner / 标记
+        if ([node isKindOfClass:[UIView class]]) {
+            UIView *v = (UIView *)node;
+            if ([v isDescendantOfView:gBar]) return;
+            VNCScanViewTree(v, 0);        // 是 UIView 就顺带扫它的子树
+            return;
         }
-        if (!win) return;
-        CGRect lb = [label convertRect:label.bounds toView:win];
-        if (lb.size.width <= 1 || lb.size.height <= 1) return;
-        CGFloat size = 18;
-        UILabel *mark = [[UILabel alloc] initWithFrame:
-                         CGRectMake(CGRectGetMaxX(lb) + 6,
-                                    CGRectGetMidY(lb) - size / 2, size, size)];
-        mark.text = ok ? @"✅" : @"❌";
-        mark.font = [UIFont systemFontOfSize:15];
-        mark.textAlignment = NSTextAlignmentCenter;
-        mark.backgroundColor = [UIColor clearColor];
-        mark.userInteractionEnabled = NO;
-        mark.tag = (NSInteger)(uintptr_t)label;
-        [win addSubview:mark];
-        [gOverlayViews addObject:mark];
+        NSString *lbl = nil;
+        @try { lbl = [node accessibilityLabel]; } @catch (NSException *e) {}
+        if (lbl.length > 0) {
+            CGRect r = CGRectZero;
+            @try { r = [node accessibilityFrame]; } @catch (NSException *e) {}
+            VNCAddItem(node, r, lbl, NO);
+        }
+        id kids = nil;
+        @try { kids = [node accessibilityElements]; } @catch (NSException *e) {}
+        if (kids) VNCScanAccessibility(kids, depth + 1);
     } @catch (NSException *e) {}
+}
+
+// 标记管理：key（文字+位置）→ window 上的小标签
+// ★ 用字典按 key 复用，位置每轮刷新（列表滚动时跟着走，滚走的自动删）
+static NSMutableDictionary<NSString *, UILabel *> *gMarks = nil;
+
+static void VNCReconcileMarks(NSArray<NSDictionary *> *wanted) {
+    // wanted: @[ @{key, x, y, text} ]（window 坐标）
+    if (!gMarks) gMarks = [NSMutableDictionary dictionary];
+    UIWindow *win = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (!w.hidden && w.isKeyWindow) { win = w; break; }
+    }
+    if (!win) return;
+    NSMutableSet *alive = [NSMutableSet set];
+    for (NSDictionary *d in wanted) {
+        NSString *key = d[@"key"];
+        if (!key) continue;
+        [alive addObject:key];
+        UILabel *mark = gMarks[key];
+        if (!mark) {
+            mark = [[UILabel alloc] initWithFrame:CGRectZero];
+            mark.font = [UIFont systemFontOfSize:15];
+            mark.textAlignment = NSTextAlignmentCenter;
+            mark.backgroundColor = [UIColor clearColor];
+            mark.userInteractionEnabled = NO;
+            [win addSubview:mark];
+            gMarks[key] = mark;
+        }
+        mark.text = d[@"text"];
+        mark.frame = CGRectMake([d[@"x"] doubleValue], [d[@"y"] doubleValue], 20, 20);
+        mark.hidden = NO;
+    }
+    for (NSString *k in [gMarks allKeys]) {
+        if (![alive containsObject:k]) {
+            UILabel *m = gMarks[k];
+            [m removeFromSuperview];
+            [gMarks removeObjectForKey:k];
+        }
+    }
 }
 
 // ============================================================================
@@ -553,104 +605,96 @@ static BOOL VNCHostLooksValid(NSString *host) {
     return YES;
 }
 
-// 刷新所有标记：根据 aliasName -> host 的映射，给对应 label 打 ✅/❌
+// 刷新所有标记：双树扫描 → 名称匹配 → 在文字右侧摆 ✅/❌
 static void VNCRefreshMarks(void) {
     @try {
-        // ★ 清理：对应的 label view 已不在屏幕上（滚动/复用）的标记要删掉
-        if (gOverlayViews.count > 0) {
-            NSMutableArray *dead = [NSMutableArray array];
-            for (UIView *v in gOverlayViews) {
-                if (!v.superview || v.hidden) { [dead addObject:v]; continue; }
-                UIView *owner = (__bridge UIView *)(void *)(uintptr_t)v.tag;
-                if (!owner || owner.window == nil) [dead addObject:v];
-            }
-            for (UIView *v in dead) { [v removeFromSuperview]; [gOverlayViews removeObject:v]; }
-        }
         if (!gServers || gServers.count == 0) return;
-        // 收集所有「文字 view」（SwiftUI 的 Text 不在 UILabel 里，用 accessibility）
-        NSMutableArray *labels = [NSMutableArray array];
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (!w || w.hidden) continue;
-            VNCCollectTextViews(w, labels, 0);
-        }
-        // 去重（同一 view 可能既是 UILabel 又有 accessibility）
-        NSMutableArray *uniq = [NSMutableArray array];
-        NSMutableSet *seen = [NSMutableSet set];
-        for (UIView *v in labels) {
-            NSString *k = [NSString stringWithFormat:@"%p", v];
-            if ([seen containsObject:k]) continue;
-            [seen addObject:k];
-            [uniq addObject:v];
-        }
-        labels = uniq;
+        if (!gTextItems) gTextItems = [NSMutableArray array];
+        if (!gTextKeep) gTextKeep = [NSMutableArray array];
+        for (NSValue *v in gTextItems) { VNCTextItem *it = (VNCTextItem *)v.pointerValue; free(it); }
+        [gTextItems removeAllObjects];
+        [gTextKeep removeAllObjects];
 
-        // ★ 诊断：首次刷新时把扫到的文字打出来
+        UIWindow *win = nil;
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (!w.hidden && w.isKeyWindow) { win = w; break; }
+        }
+        if (!win) return;
+
+        // A) 视图树
+        VNCScanViewTree(win, 0);
+        // B) 辅助功能树（SwiftUI 文字在这里）
+        id ax = nil;
+        @try { ax = [win accessibilityElements]; } @catch (NSException *e) {}
+        if (ax) VNCScanAccessibility(ax, 0);
+
+        // 当前 banner 文字（我自己的 UI，不能当成服务器名）
+        NSString *bannerText = gBarLabel ? gBarLabel.text : nil;
+
+        // 首次诊断输出
         static BOOL logged = NO;
-        if (!logged && labels.count > 0) {
+        if (!logged && gTextItems.count > 0) {
             logged = YES;
             NSMutableArray *ts = [NSMutableArray array];
-            for (UIView *lb in labels) {
-                NSString *t = VNCTextOfView(lb);
-                if (t.length > 0 && t.length < 40) [ts addObject:t];
+            for (NSValue *v in gTextItems) {
+                VNCTextItem *it = (VNCTextItem *)v.pointerValue;
+                if (it->text.length && it->text.length < 40) [ts addObject:it->text];
             }
-            VNCLog(@"textviews(%lu): %@", (unsigned long)ts.count,
+            VNCLog(@"textitems(%lu): %@", (unsigned long)ts.count,
                    [ts componentsJoinedByString:@" | "]);
-            NSMutableArray *an = [NSMutableArray array];
-            for (VNCServer *sv in gServers) if (sv.aliasName.length) [an addObject:sv.aliasName];
-            VNCLog(@"server aliasNames(%lu): %@", (unsigned long)an.count,
-                   [an componentsJoinedByString:@" | "]);
         }
-        for (UIView *lb in labels) {
-            NSString *text = VNCTextOfView(lb);
+
+        NSMutableArray *wanted = [NSMutableArray array];
+        for (NSValue *v in gTextItems) {
+            VNCTextItem *it = (VNCTextItem *)v.pointerValue;
+            NSString *text = it->text;
             if (text.length == 0) continue;
-            // 找匹配 aliasName 的服务器
-            BOOL matched = NO;
+            if (bannerText && [text isEqualToString:bannerText]) continue;
+            if ([text containsString:@"VPNNodeCheck"]) continue;
+            if ([text containsString:@"延迟"] || [text containsString:@"毫秒"]) continue; // 延迟行不贴
+            // 找匹配的服务器
             for (VNCServer *sv in gServers) {
-                BOOL nameHit = NO;
-                if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) nameHit = YES;
-                else if (sv.clusterName.length && [text isEqualToString:sv.clusterName]) nameHit = YES;
+                BOOL hit = NO;
+                if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) hit = YES;
+                else if (sv.clusterName.length && [text isEqualToString:sv.clusterName]) hit = YES;
                 else {
-                    // ★ 中文本地化名（如「US - 凤凰城」「洛杉矶 - 21」）
                     NSArray *cands = VNCNameCandidates(sv);
                     for (NSString *c in cands) {
-                        if (c.length >= 2 && [text isEqualToString:c]) { nameHit = YES; break; }
-                        if (c.length >= 3 && [text containsString:c]) { nameHit = YES; break; }
+                        if (c.length >= 2 && [text isEqualToString:c]) { hit = YES; break; }
+                        if (c.length >= 3 && [text containsString:c]) { hit = YES; break; }
                     }
                 }
-                if (nameHit) {
-                    BOOL ok = NO;
+                if (hit) {
+                    BOOL ok = (sv.delay > 0);
                     @synchronized (gProbeResults) {
-                        NSNumber *v = gProbeResults[sv.host];
-                        if (v != nil) ok = [v boolValue];
+                        NSNumber *pv = gProbeResults[sv.host];
+                        if (pv != nil) ok = [pv boolValue];
                     }
-                    // ★ host 加密拿不到（不是合法 IP/域名）→ 用 App 自己的 delay 判断
-                    if (!VNCHostLooksValid(sv.host)) {
-                        ok = (sv.delay > 0);
-                    }
-                    VNCAddMarkForLabel(lb, ok);
-                    matched = YES;
+                    if (!VNCHostLooksValid(sv.host)) ok = (sv.delay > 0);
+                    // 把屏幕坐标转成 window 坐标（accessibilityFrame 已是屏幕坐标）
+                    CGRect fr = it->frame;
+                    if (CGRectIsEmpty(fr)) continue;
+                    CGRect wr = [win convertRect:fr fromWindow:nil];
+                    // 无 key、❌ 不贴
+                    if (!ok) break;
+                    NSDictionary *d = @{
+                        @"key": [NSString stringWithFormat:@"%@|%.0f|%.0f", text, wr.origin.x, wr.origin.y],
+                        @"x": @(CGRectGetMaxX(wr) + 4),
+                        @"y": @(CGRectGetMidY(wr) - 10),
+                        @"text": @"✅",
+                    };
+                    [wanted addObject:d];
                     break;
                 }
             }
-            if (!matched) {
-                // 这个 label 不再是服务器名（滚动复用）→ 移除它的标记
-                for (UIView *v in [gOverlayViews copy]) {
-                    if (v.tag == (NSInteger)(uintptr_t)lb) {
-                        [v removeFromSuperview];
-                        [gOverlayViews removeObject:v];
-                    }
-                }
-            }
         }
+        VNCReconcileMarks(wanted);
     } @catch (NSException *e) {}
 }
 
 // ============================================================================
 // 4) 顶部浮层 UI
 // ============================================================================
-static UIView *gBar = nil;
-static UILabel *gBarLabel = nil;
-
 static void VNCInstallBar(UIWindow *window) {
     if (!window || gBar) return;
     @try {
@@ -720,7 +764,6 @@ static void VNCInit(void) {
         VNCLog(@"=== VPNNodeCheck LOADED (pid=%d) ===", getpid());
         VNCLog(@"log path: %@", gLogPath ?: @"(nil)");
         gProbeResults = [NSMutableDictionary dictionary];
-        gOverlayViews = [NSMutableArray array];
 
         gServers = [VNCReadServers() mutableCopy] ?: [NSMutableArray array];
         VNCLog(@"servers=%lu", (unsigned long)gServers.count);
