@@ -561,7 +561,7 @@ static void VNCRefreshMarks(void) {
             NSMutableArray *dead = [NSMutableArray array];
             for (UIView *v in gOverlayViews) {
                 if (!v.superview || v.hidden) { [dead addObject:v]; continue; }
-                UIView *owner = (UIView *)(uintptr_t)v.tag;
+                UIView *owner = (__bridge UIView *)(void *)(uintptr_t)v.tag;
                 if (!owner || owner.window == nil) [dead addObject:v];
             }
             for (UIView *v in dead) { [v removeFromSuperview]; [gOverlayViews removeObject:v]; }
