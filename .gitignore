@@ -1,0 +1,9 @@
+.build/
+out/
+*.deb
+*.dylib
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+_art*/
