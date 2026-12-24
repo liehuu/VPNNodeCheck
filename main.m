@@ -141,6 +141,19 @@ static void VNCLogTables(sqlite3 *db) {
     VNCLog(@"sqlite tables: %@", [ts componentsJoinedByString:@" | "]);
 }
 
+static void VNCLogAllColumns(sqlite3 *db, NSString *table) {
+    NSString *q = [NSString stringWithFormat:@"SELECT name FROM PRAGMA_TABLE_INFO('%@')", table];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) != SQLITE_OK) return;
+    NSMutableArray *cs = [NSMutableArray array];
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *nm = (const char *)sqlite3_column_text(st, 0);
+        if (nm) [cs addObject:[NSString stringWithUTF8String:nm]];
+    }
+    sqlite3_finalize(st);
+    VNCLog(@"cols of %@: %@", table, [cs componentsJoinedByString:@" | "]);
+}
+
 static NSArray<VNCServer *> *VNCReadServers(void) {
     NSMutableArray *out = [NSMutableArray array];
     @try {
@@ -191,6 +204,7 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
         }
         if (!table) { VNCLog(@"no server table found"); sqlite3_close(db); return out; }
         VNCLog(@"table: %@", table);
+        VNCLogAllColumns(db, table);
 
         // 找需要的列
         NSString *cHost = VNCSQLiteFindColumn(db, table.UTF8String, "ZHOST");
@@ -434,6 +448,18 @@ static void VNCAddMarkForLabel(UILabel *label, BOOL ok) {
     } @catch (NSException *e) {}
 }
 
+// 判断 host 是否像正常的 IP / 域名（加密后的乱码不是）
+static BOOL VNCHostLooksValid(NSString *host) {
+    if (!host.length || host.length > 60) return NO;
+    // 只允许 [0-9a-zA-Z.-] 且必须含 '.' 或 ':'（IP/域名）
+    NSCharacterSet *okc = [NSCharacterSet characterSetWithCharactersInString:
+        @"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:_"];
+    if ([host rangeOfCharacterFromSet:[okc invertedSet]].location != NSNotFound) return NO;
+    if ([host rangeOfString:@"."].location == NSNotFound &&
+        [host rangeOfString:@":"].location == NSNotFound) return NO;
+    return YES;
+}
+
 // 刷新所有标记：根据 aliasName -> host 的映射，给对应 label 打 ✅/❌
 static void VNCRefreshMarks(void) {
     @try {
@@ -473,11 +499,20 @@ static void VNCRefreshMarks(void) {
             // 找匹配 aliasName 的服务器
             BOOL matched = NO;
             for (VNCServer *sv in gServers) {
-                if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) {
+                BOOL nameHit = NO;
+                if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) nameHit = YES;
+                else if (sv.clusterName.length && [text isEqualToString:sv.clusterName]) nameHit = YES;
+                else if (sv.aliasName.length && sv.aliasName.length > 2 && [text containsString:sv.aliasName]) nameHit = YES;
+                else if (sv.clusterName.length && sv.clusterName.length > 2 && [text containsString:sv.clusterName]) nameHit = YES;
+                if (nameHit) {
                     BOOL ok = NO;
                     @synchronized (gProbeResults) {
                         NSNumber *v = gProbeResults[sv.host];
-                        ok = (v != nil && [v boolValue]);
+                        if (v != nil) ok = [v boolValue];
+                    }
+                    // ★ host 加密拿不到（不是合法 IP/域名）→ 用 App 自己的 delay 判断
+                    if (!VNCHostLooksValid(sv.host)) {
+                        ok = (sv.delay > 0);
                     }
                     VNCAddMarkForLabel(lb, ok);
                     matched = YES;
