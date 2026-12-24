@@ -282,6 +282,8 @@ static NSMutableArray<VNCServer *> *gServers = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
 static BOOL gProbing = NO;
 
+static void VNCUpdateBar(void);
+
 static void VNCOnActiveVPNHost(NSString *host) {
     if (host.length == 0) return;
     @try {
@@ -296,8 +298,6 @@ static void VNCOnActiveVPNHost(NSString *host) {
         dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
     } @catch (NSException *e) {}
 }
-
-static void VNCUpdateBar(void);
 
 static void VNCRunProbes(void) {
     if (gProbing) return;
@@ -526,7 +526,7 @@ static void VNCInit(void) {
         gProbeResults = [NSMutableDictionary dictionary];
         gOverlayViews = [NSMutableArray array];
 
-        gServers = [VNCReadServers mutableCopy] ?: [NSMutableArray array];
+        gServers = [VNCReadServers() mutableCopy] ?: [NSMutableArray array];
         VNCLog(@"servers=%lu", (unsigned long)gServers.count);
         for (VNCServer *s in gServers) {
             VNCLog(@"  server: %@:%ld cluster=%@ delay=%.0f vip=%d",
