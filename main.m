@@ -1,32 +1,40 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
-#import <NetworkExtension/NetworkExtension.h>
 #import <CoreData/CoreData.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
-#import <pthread.h>
 #import <string.h>
 #import <stdio.h>
 #import <stdlib.h>
-#import <time.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <netinet/tcp.h>
+#import <arpa/inet.h>
+#import <netdb.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <errno.h>
 
 // ============================================================================
 // VPNNodeCheck —— VPN Super (com.mobi.mobilejump.freevpn) 节点真实连通检测
 //
-// 为什么需要它（从 IPA 分析出来的机制）：
-//   · App 的「延迟」= AppleSimplePing 的 ICMP ping，只测 host 能不能 ping 通
-//   · 真正连接要拉 .ovpn 配置 + OpenVPN/TunnelKit 握手 + 认证 → 任何一步失败就连不上
-//   · App 的「最快」= 按 ping delay 排序 → 「ping 快」≠「能连上」
-//   · App 连接失败会自动切服务器（backupServers），但界面上从不显示「这个节点其实连不上」
+// 【为什么需要】
+//   IPA 分析结论：
+//     · App 的「延迟」= AppleSimplePing 的 ICMP ping，只测 host 能不能 ping 通
+//     · 真正连接要：拉 .ovpn 配置 + OpenVPN/TunnelKit 握手 + 认证
+//       → 任何一步失败就连不上
+//     · App 的「最快」= 按 ping delay 排序 → ping 快 ≠ 能连上
+//     · App 连不上会自动切服务器，但界面上从不告诉你哪个节点其实连不上
 //
-// 本插件把「真连通」和「ping 快」分开记录：
-//   1) 服务器列表：从 App 的 CoreData (ServersModel.sqlite) 读 VpnServerEntity
-//      (host, port, clusterName, delay, isVIPServer, svip...)
-//   2) 真连通结果：监听 NEVPNStatusDidChangeNotification + 记录当前连接的 server
-//      → 连上 = 该 host 真实连通；连接失败/超时 = 该 host 连不上
-//   3) UI：在服务器列表 cell 上叠加 ✅/❌ 标记 + 顶部状态条
+// 【本插件做什么】
+//   打开 App 后主动对每个节点做 TCP 端口连通测试：
+//     · TCP 能建连 → 节点端口开着，很可能能连（✅）
+//     · TCP 拒绝/超时 → 该节点连不上（❌）
+//   在屏幕顶部浮层显示「可连 / 不可连」结果，与 App 的 ping 延迟对照。
+//   TCP 测试比 ICMP ping 更接近真实（ping 只测 host 可达；TCP 测服务端口）。
 //
-// 数据全部来自 App 自身（不重复实现 VPN 协议、不干扰 App 连接逻辑）。
+// 【为什么不用 App 内部连接接口】
+//   App 用 Swift（非 @objc）方法 + SwiftUI，运行时无法可靠 hook/调用连接服务。
+//   TCP 探测是纯 socket 操作，独立可靠，打开 App 即可出结果。
 // ============================================================================
 
 // ---- 日志落文件（RootHide 路径重映射：多候选）----
@@ -77,170 +85,185 @@ static NSString *VNCInitLogPath(void) {
     return nil;
 }
 
-// ---- hook 工具：纯 objc runtime，免 substrate ----
-#define VNC_MAX_HOOKS 64
-static char gHookKeys[VNC_MAX_HOOKS][256];
-static int  gHookCount = 0;
-static pthread_mutex_t gHookMutex = PTHREAD_MUTEX_INITIALIZER;
+// ============================================================================
+// 1) 服务器模型 + 读取（CoreData: ServersModel.sqlite, VpnServerEntity）
+// ============================================================================
+@interface VNCServer : NSObject
+@property (nonatomic, copy) NSString *host;
+@property (nonatomic, assign) NSInteger port;
+@property (nonatomic, copy) NSString *clusterName;
+@property (nonatomic, assign) double delay;
+@property (nonatomic, assign) BOOL isVIP;
+@property (nonatomic, copy) NSString *countryCode;
+@end
+@implementation VNCServer
+@end
 
-static BOOL VNCHookup(Class cls, SEL sel, IMP newImp, IMP *outOld) {
-    if (!cls || !sel || !newImp) return NO;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return NO;
-    char key[256];
-    snprintf(key, sizeof(key), "%s|%s", class_getName(cls), sel_getName(sel));
-    pthread_mutex_lock(&gHookMutex);
-    for (int i = 0; i < gHookCount; i++) {
-        if (strcmp(gHookKeys[i], key) == 0) {
-            pthread_mutex_unlock(&gHookMutex);
-            if (outOld) *outOld = NULL;
-            return NO;
+static NSManagedObjectContext *gCtx = nil;
+
+static NSManagedObjectContext *VNCGetContext(void) {
+    if (gCtx) return gCtx;
+    @try {
+        NSBundle *main = [NSBundle mainBundle];
+        NSURL *modelURL = [main URLForResource:@"ServersModel" withExtension:@"momd"];
+        if (!modelURL) {
+            modelURL = [main URLForResource:@"ServersModel" withExtension:@"mom"];
         }
-    }
-    BOOL reg = NO;
-    if (gHookCount < VNC_MAX_HOOKS) {
-        strncpy(gHookKeys[gHookCount], key, sizeof(gHookKeys[0]) - 1);
-        gHookKeys[gHookCount][sizeof(gHookKeys[0]) - 1] = '\0';
-        gHookCount++;
-        reg = YES;
-    }
-    pthread_mutex_unlock(&gHookMutex);
-    if (!reg) { if (outOld) *outOld = NULL; return NO; }
-    IMP old = method_setImplementation(m, newImp);
-    if (outOld) *outOld = old;
-    return YES;
-}
-
-// ============================================================================
-// 1) 真实连通结果表：host -> @{ @"state": @"ok"|@"fail", @"time": date }
-//    持久化到 NSUserDefaults，跨启动保留
-// ============================================================================
-static NSMutableDictionary<NSString *, NSDictionary *> *gHostResults = nil;
-
-static void VNCLoadResults(void) {
-    @try {
-        id r = [[NSUserDefaults standardUserDefaults] objectForKey:@"VPNNodeCheck.results"];
-        if ([r isKindOfClass:[NSDictionary class]]) {
-            gHostResults = [r mutableCopy];
-        } else {
-            gHostResults = [NSMutableDictionary dictionary];
+        NSManagedObjectModel *model =
+            modelURL ? [[NSManagedObjectModel alloc] initWithContentsOfURL:modelURL] : nil;
+        if (!model) {
+            VNCLog(@"ServersModel.momd not found in bundle");
+            return nil;
         }
-    } @catch (NSException *e) {
-        gHostResults = [NSMutableDictionary dictionary];
-    }
-}
-
-static void VNCSaveResults(void) {
-    @try {
-        [[NSUserDefaults standardUserDefaults] setObject:gHostResults
-                                                  forKey:@"VPNNodeCheck.results"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-    } @catch (NSException *e) {}
-}
-
-static void VNCSetResult(NSString *host, BOOL ok) {
-    if (!host.length) return;
-    if (!gHostResults) gHostResults = [NSMutableDictionary dictionary];
-    gHostResults[host] = @{
-        @"state": ok ? @"ok" : @"fail",
-        @"time": @([[NSDate date] timeIntervalSince1970]),
-    };
-    VNCSaveResults();
-    VNCLog(@"result: host=%@ -> %@", host, ok ? @"OK" : @"FAIL");
-}
-
-// ============================================================================
-// 2) 读 App 的服务器列表（CoreData：ServersModel.sqlite）
-//    在 App 沙盒的 Documents/Library 等位置找 sqlite 文件
-// ============================================================================
-static NSArray<NSDictionary *> *VNCReadServers(void) {
-    NSMutableArray *servers = [NSMutableArray array];
-    @try {
-        // App 的 CoreData 模型名= ServersModel，找 sqlite
-        NSString *appSupport = nil;
-        @try {
-            appSupport = [NSSearchPathForDirectoriesInDomains(
-                NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
-        } @catch (NSException *e) {}
-        NSMutableArray *dbs = [NSMutableArray array];
-        for (NSString *base in @[appSupport ?: @"", [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]]) {
-            if (!base.length) continue;
-            NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:base];
+        NSString *sqlitePath = nil;
+        NSArray *dirs = NSSearchPathForDirectoriesInDomains(
+            NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        if (dirs.count) {
+            NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
             for (NSString *rel in e) {
                 if ([rel hasSuffix:@"ServersModel.sqlite"]) {
-                    [dbs addObject:[base stringByAppendingPathComponent:rel]];
+                    sqlitePath = [dirs[0] stringByAppendingPathComponent:rel];
                     break;
                 }
             }
         }
-        for (NSString *db in dbs) {
-            NSError *err = nil;
-            // 用 NSManagedObject 直接读 CoreData 需要 model；改用 sqlite3 C API 直接查
-            // 这里只做「文件是否存在」的探测，真正读取放到 VNCSQLiteRead
-            VNCLog(@"sqlite found: %@", db);
+        if (!sqlitePath) {
+            dirs = NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES);
+            if (dirs.count) {
+                NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
+                for (NSString *rel in e) {
+                    if ([rel hasSuffix:@"ServersModel.sqlite"]) {
+                        sqlitePath = [dirs[0] stringByAppendingPathComponent:rel];
+                        break;
+                    }
+                }
+            }
         }
-    } @catch (NSException *e) {}
-    return servers;
+        VNCLog(@"sqlite path: %@", sqlitePath ?: @"(nil)");
+        if (!sqlitePath) return nil;
+        NSPersistentStoreCoordinator *coord =
+            [[NSPersistentStoreCoordinator alloc] initWithManagedObjectModel:model];
+        NSError *err = nil;
+        [coord addPersistentStoreWithType:NSSQLiteStoreType
+                            configuration:nil
+                                      URL:[NSURL fileURLWithPath:sqlitePath]
+                                  options:nil
+                                    error:&err];
+        if (err) { VNCLog(@"store err: %@", err); return nil; }
+        gCtx = [[NSManagedObjectContext alloc]
+                  initWithConcurrencyType:NSMainQueueConcurrencyType];
+        gCtx.persistentStoreCoordinator = coord;
+    } @catch (NSException *e) {
+        VNCLog(@"ctx exception: %@", e);
+    }
+    return gCtx;
+}
+
+static NSArray<VNCServer *> *VNCReadServers(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        NSManagedObjectContext *ctx = VNCGetContext();
+        if (!ctx) return out;
+        NSFetchRequest *req = [NSFetchRequest fetchRequestWithEntityName:@"VpnServerEntity"];
+        NSError *err = nil;
+        NSArray *objs = [ctx executeFetchRequest:req error:&err];
+        if (err) { VNCLog(@"fetch err: %@", err); return out; }
+        for (NSManagedObject *mo in objs) {
+            VNCServer *s = [VNCServer new];
+            id h = [mo valueForKey:@"host"];
+            s.host = [h isKindOfClass:[NSString class]] ? h : @"";
+            id port = [mo valueForKey:@"port"];
+            s.port = [port isKindOfClass:[NSNumber class]] ? [port integerValue] : 0;
+            id cn = [mo valueForKey:@"clusterName"];
+            s.clusterName = [cn isKindOfClass:[NSString class]] ? cn : @"";
+            id delay = [mo valueForKey:@"delay"];
+            s.delay = [delay isKindOfClass:[NSNumber class]] ? [delay doubleValue] : -1;
+            id vip = [mo valueForKey:@"isVIPServer"];
+            s.isVIP = [vip isKindOfClass:[NSNumber class]] ? [vip boolValue] : NO;
+            id cc = [mo valueForKey:@"countryCode"];
+            s.countryCode = [cc isKindOfClass:[NSString class]] ? cc : @"";
+            if (s.host.length) [out addObject:s];
+        }
+        VNCLog(@"servers loaded: %lu", (unsigned long)out.count);
+    } @catch (NSException *e) {
+        VNCLog(@"read servers exception: %@", e);
+    }
+    return out;
 }
 
 // ============================================================================
-// 3) 当前连接的服务器：从 App 的 VpnServerEntity 里通过 KVC 尝试拿
-//    iOS 的 NEVPNManager 只知道状态；服务器由 App 自己存
+// 2) 主动 TCP 连通探测：connect(host, port) 超时 2 秒
 // ============================================================================
-static NSString *gLastHost = nil;
+static BOOL VNCTCPProbe(NSString *host, NSInteger port, int timeoutSec) {
+    if (!host.length || port <= 0) return NO;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%ld", (long)port);
+    if (getaddrinfo(host.UTF8String, portStr, &hints, &res) != 0 || !res) return NO;
 
-static void VNCOnVPNStatus(NEVPNStatus status) {
-    @try {
-        switch (status) {
-            case NEVPNStatusConnected:
-                if (gLastHost.length) VNCSetResult(gLastHost, YES);
-                VNCLog(@"VPN status: CONNECTED host=%@", gLastHost ?: @"(unknown)");
-                break;
-            case NEVPNStatusDisconnected:
-                if (gLastHost.length) VNCSetResult(gLastHost, NO);
-                VNCLog(@"VPN status: DISCONNECTED host=%@", gLastHost ?: @"(unknown)");
-                break;
-            case NEVPNStatusConnecting:
-                VNCLog(@"VPN status: CONNECTING");
-                break;
-            case NEVPNStatusReasserting:
-                VNCLog(@"VPN status: REASSERTING");
-                break;
-            case NEVPNStatusDisconnecting:
-                VNCLog(@"VPN status: DISCONNECTING");
-                break;
-            default:
-                break;
+    BOOL ok = NO;
+    for (struct addrinfo *p = res; p && !ok; p = p->ai_next) {
+        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) continue;
+        int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int r = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (r == 0) {
+            ok = YES;
+        } else if (errno == EINPROGRESS) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            struct timeval tv;
+            tv.tv_sec = timeoutSec;
+            tv.tv_usec = 0;
+            if (select(fd + 1, NULL, &wfds, NULL, &tv) > 0) {
+                int soErr = 0;
+                socklen_t len = sizeof(soErr);
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len);
+                if (soErr == 0) ok = YES;
+            }
         }
-    } @catch (NSException *e) {}
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return ok;
 }
-
-static NSString *VNCStr(id obj, NSString *key) {
-    @try {
-        id v = [obj valueForKey:key];
-        if ([v isKindOfClass:[NSString class]]) return v;
-        if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
-    } @catch (NSException *e) {}
-    return nil;
-}
-
-// 用 KVC 从 App 的内存对象里找「当前服务器」的 host
-static NSString *VNCProbeCurrentServerHost(void) {
-    // 尝试从 NEVPNManager 的配置里读（连接后 profile 里可能有）
-    @try {
-        NEVPNManager *mgr = [NEVPNManager sharedManager];
-        NSArray *protos = mgr.protocolConfiguration ? @[mgr.protocolConfiguration] : @[];
-        for (id p in protos) {
-            NSString *server = VNCStr(p, @"serverAddress");
-            if (server.length) return server;
-        }
-    } @catch (NSException *e) {}
-    return nil;
-}
-
 
 // ============================================================================
-// 4) UI：在窗口顶部画一条状态条（显示「当前 host 真连通 / 秒数」）
+// 3) 探测结果表 + 后台探测
+// ============================================================================
+static NSMutableArray<VNCServer *> *gServers = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
+static BOOL gProbing = NO;
+
+static void VNCUpdateBar(void);
+
+static void VNCRunProbes(void) {
+    if (gProbing) return;
+    gProbing = YES;
+    NSArray *servers = gServers;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        for (VNCServer *s in servers) {
+            if (!s.host.length || s.port <= 0) continue;
+            BOOL ok = VNCTCPProbe(s.host, s.port, 2);
+            @synchronized (gProbeResults) {
+                gProbeResults[s.host] = @(ok);
+            }
+            VNCLog(@"probe %@:%ld -> %@", s.host, (long)s.port, ok ? @"OK" : @"FAIL");
+            dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
+        }
+        gProbing = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
+    });
+}
+
+// ============================================================================
+// 4) 顶部浮层 UI
 // ============================================================================
 static UIView *gBar = nil;
 static UILabel *gBarLabel = nil;
@@ -250,16 +273,17 @@ static void VNCInstallBar(UIWindow *window) {
     @try {
         UIView *host = window.rootViewController.view ?: window;
         if (!host) return;
-        CGFloat h = 30;
+        CGFloat h = 34;
         gBar = [[UIView alloc] initWithFrame:
                 CGRectMake(0, 0, host.bounds.size.width, h)];
-        gBar.backgroundColor = [UIColor colorWithRed:0 green:0 blue:0 alpha:0.75];
+        gBar.backgroundColor = [UIColor colorWithRed:0 green:0.3 blue:0 alpha:0.85];
         gBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        gBarLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, host.bounds.size.width - 20, h)];
+        gBarLabel = [[UILabel alloc] initWithFrame:
+                     CGRectMake(10, 0, host.bounds.size.width - 20, h)];
         gBarLabel.textColor = [UIColor whiteColor];
         gBarLabel.font = [UIFont systemFontOfSize:12];
         gBarLabel.adjustsFontSizeToFitWidth = YES;
-        gBarLabel.text = @"VPNNodeCheck 就绪";
+        gBarLabel.text = @"VPNNodeCheck 就绪，正在探测…";
         [gBar addSubview:gBarLabel];
         [host addSubview:gBar];
         VNCLog(@"bar installed");
@@ -269,24 +293,36 @@ static void VNCInstallBar(UIWindow *window) {
 static void VNCUpdateBar(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gBarLabel) return;
-        NSMutableString *m = [NSMutableString stringWithString:@"VPNNodeCheck | "];
-        NSArray *keys = [gHostResults.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        NSInteger shown = 0;
-        for (NSString *k in keys) {
-            NSDictionary *d = gHostResults[k];
-            BOOL ok = [d[@"state"] isEqualToString:@"ok"];
-            [m appendFormat:@"%@ %@", k, ok ? @"✅" : @"❌"];
-            shown++;
-            if (shown >= 3) { [m appendString:@" …"]; break; }
+        NSInteger total = gServers.count;
+        NSInteger done = 0, okCount = 0;
+        NSMutableArray *okHosts = [NSMutableArray array];
+        @synchronized (gProbeResults) {
+            for (NSString *h in gProbeResults.allKeys) {
+                done++;
+                if ([gProbeResults[h] boolValue]) { okCount++; [okHosts addObject:h]; }
+            }
         }
-        gBarLabel.text = m;
+        NSString *txt;
+        if (done < total) {
+            txt = [NSString stringWithFormat:@"探测中 %ld/%ld  可连 %ld",
+                   (long)done, (long)total, (long)okCount];
+        } else {
+            txt = [NSString stringWithFormat:@"探测完成：可连 %ld/%ld",
+                   (long)okCount, (long)total];
+            if (okHosts.count > 0) {
+                NSArray *sorted = [okHosts sortedArrayUsingSelector:@selector(compare:)];
+                NSArray *show = sorted.count > 3
+                    ? [sorted subarrayWithRange:NSMakeRange(0, 3)] : sorted;
+                txt = [txt stringByAppendingFormat:@"  %@",
+                       [show componentsJoinedByString:@" "]];
+            }
+        }
+        gBarLabel.text = txt;
     });
 }
 
 // ============================================================================
-// 5) 监听 App 的服务器列表 UI：给服务器 cell 加标记（通过 swizzle UITableView 布局）
-//    这里先做简单版：hook UITableViewCell 的 setTextLabel？不 ——
-//    先只做顶部状态条 + 日志，cell 标注留后续版本。
+// 5) ctor
 // ============================================================================
 __attribute__((constructor))
 static void VNCInit(void) {
@@ -294,38 +330,22 @@ static void VNCInit(void) {
         gLogPath = VNCInitLogPath();
         VNCLog(@"=== VPNNodeCheck LOADED (pid=%d) ===", getpid());
         VNCLog(@"log path: %@", gLogPath ?: @"(nil)");
+        gProbeResults = [NSMutableDictionary dictionary];
 
-        VNCLoadResults();
+        gServers = [VNCReadServers mutableCopy] ?: [NSMutableArray array];
+        VNCLog(@"servers=%lu", (unsigned long)gServers.count);
+        for (VNCServer *s in gServers) {
+            VNCLog(@"  server: %@:%ld cluster=%@ delay=%.0f vip=%d",
+                   s.host, (long)s.port, s.clusterName, s.delay, (int)s.isVIP);
+        }
 
-        // 记录 App 的服务器列表 sqlite 位置
-        VNCReadServers();
-
-        // 监听 NEVPN 状态变化（App 自己连接时会触发）
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:NEVPNStatusDidChangeNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-            @try {
-                NEVPNConnection *conn = note.object;
-                NEVPNStatus st = conn.status;
-                // 尽量补全当前 host
-                if (!gLastHost.length) {
-                    NSString *h = VNCProbeCurrentServerHost();
-                    if (h.length) gLastHost = h;
-                }
-                VNCOnVPNStatus(st);
-                VNCUpdateBar();
-            } @catch (NSException *e) {}
-        }];
-
-        // 1.5 秒后安装顶部条
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             for (UIWindow *w in [UIApplication sharedApplication].windows) {
                 if (w.isKeyWindow) { VNCInstallBar(w); break; }
             }
             VNCUpdateBar();
+            VNCRunProbes();
         });
 
         VNCLog(@"init done");

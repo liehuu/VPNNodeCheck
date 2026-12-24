@@ -26,7 +26,6 @@ xcrun clang -target "$TRIPLE" -isysroot "$SDK" \
   -dynamiclib -fobjc-arc -Os -Wall -Wextra \
   -Wno-unused-parameter \
   -framework Foundation -framework UIKit \
-  -framework NetworkExtension \
   -framework CoreGraphics -framework QuartzCore -framework CoreFoundation \
   -Xlinker -install_name -Xlinker \
     "@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/VPNNodeCheck.dylib" \
