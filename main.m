@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <CoreData/CoreData.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <string.h>
 #import <stdio.h>
@@ -247,18 +248,38 @@ static void VNCRunProbes(void) {
     if (gProbing) return;
     gProbing = YES;
     NSArray *servers = gServers;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        for (VNCServer *s in servers) {
-            if (!s.host.length || s.port <= 0) continue;
+    // ★ 按 ping 延迟从小到大排序：先测「看起来快」的，用户等得短
+    NSArray *sorted = [servers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
+        if (a.delay < 0 && b.delay < 0) return NSOrderedSame;
+        if (a.delay < 0) return NSOrderedDescending;
+        if (b.delay < 0) return NSOrderedAscending;
+        if (a.delay < b.delay) return NSOrderedAscending;
+        if (a.delay > b.delay) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    // ★ 并发上限 8：太多会拖慢/触发限流，太少太慢
+    dispatch_semaphore_t sem = dispatch_semaphore_create(8);
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    for (VNCServer *s in sorted) {
+        if (!s.host.length || s.port <= 0) continue;
+        dispatch_group_enter(grp);
+        dispatch_async(q, ^{
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             BOOL ok = VNCTCPProbe(s.host, s.port, 2);
+            dispatch_semaphore_signal(sem);
             @synchronized (gProbeResults) {
                 gProbeResults[s.host] = @(ok);
             }
             VNCLog(@"probe %@:%ld -> %@", s.host, (long)s.port, ok ? @"OK" : @"FAIL");
             dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
-        }
+            dispatch_group_leave(grp);
+        });
+    }
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
         gProbing = NO;
-        dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
+        VNCUpdateBar();
+        VNCLog(@"probe all done");
     });
 }
 
@@ -291,6 +312,11 @@ static void VNCInstallBar(UIWindow *window) {
 }
 
 static void VNCUpdateBar(void) {
+    // ★ 节流：探测循环里每个结果都调一次，节点多时会狂刷主线程
+    static CFTimeInterval last = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - last < 0.3) return;
+    last = now;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gBarLabel) return;
         NSInteger total = gServers.count;
