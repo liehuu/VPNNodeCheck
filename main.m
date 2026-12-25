@@ -380,6 +380,24 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                     if (cFK) break;
                 }
                 if (!gQuietRead) VNCLog(@"svc cols: ports=%@ fk=%@", cPorts, cFK);
+                // ★ 诊断：service 表全部列名（找协议列：protocol/type/vpnType…）
+                if (!gQuietRead) {
+                    static BOOL loggedSvcCols = NO;
+                    if (!loggedSvcCols) {
+                        loggedSvcCols = YES;
+                        NSMutableArray *allCols = [NSMutableArray array];
+                        sqlite3_stmt *cs = NULL;
+                        NSString *q2 = [NSString stringWithFormat:@"SELECT name FROM PRAGMA_TABLE_INFO('%@')", svcTable];
+                        if (sqlite3_prepare_v2(db, q2.UTF8String, -1, &cs, NULL) == SQLITE_OK) {
+                            while (sqlite3_step(cs) == SQLITE_ROW) {
+                                const char *nm = (const char *)sqlite3_column_text(cs, 0);
+                                if (nm) [allCols addObject:[NSString stringWithUTF8String:nm]];
+                            }
+                            sqlite3_finalize(cs);
+                        }
+                        VNCLog(@"svc ALL cols: %@", [allCols componentsJoinedByString:@" | "]);
+                    }
+                }
                 if (cPorts && cFK) {
                     // ★ 模型里 ports 用 IntArrayTransformer（和 host 的 Crypto 同一机制）
                     id trans = [NSValueTransformer valueTransformerForName:@"IntArrayTransformer"];
