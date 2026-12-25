@@ -234,6 +234,34 @@ static NSString *VNCFindDBPath(void) {
     return nil;
 }
 
+static BOOL VNCHostLooksValid(NSString *host);
+
+static void VNCBuildNameIndex(void);
+static void VNCRunProbes(void);
+
+// 重读 DB 并重载（静默）；返回 YES 表示 gServers 变了
+static BOOL VNCReloadServers(BOOL quiet) {
+    BOOL wasQuiet = gQuietRead;
+    if (quiet) gQuietRead = YES;
+    NSArray *fresh = VNCReadServers();
+    gQuietRead = wasQuiet;
+    if (fresh.count == 0) return NO;
+    BOOL changed = NO;
+    if (fresh.count != gServers.count) changed = YES;
+    else {
+        for (NSUInteger i = 0; i < fresh.count; i++) {
+            VNCServer *a = gServers[i], *b = fresh[i];
+            if (![a.host isEqualToString:b.host] || a.port != b.port) { changed = YES; break; }
+        }
+    }
+    if (!changed) return NO;
+    gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+    gNameIndex = nil;
+    VNCBuildNameIndex();
+    VNCRunProbes();
+    return YES;
+}
+
 static NSArray<VNCServer *> *VNCReadServers(void) {
     NSMutableArray *out = [NSMutableArray array];
     @try {
@@ -401,9 +429,21 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                                     if ([pl isKindOfClass:[NSArray class]]) arr = (NSArray *)pl;
                                 } @catch (NSException *e) {}
                             }
+                            {
+                                static int dbgN = 0;
+                                if (dbgN < 3) {
+                                    dbgN++;
+                                    VNCLog(@"ports fk=%ld arr=%@ first=%@", (long)fk,
+                                           arr ? @(arr.count) : @"nil",
+                                           arr.firstObject ?: @"nil");
+                                }
+                            }
                             if (arr.count > 0) {
                                 id first = arr.firstObject;
                                 if ([first isKindOfClass:[NSNumber class]]) {
+                                    VNCServer *sv = byPK[@(fk)];
+                                    if (sv) sv.port = [first integerValue];
+                                } else if ([first isKindOfClass:[NSString class]]) {
                                     VNCServer *sv = byPK[@(fk)];
                                     if (sv) sv.port = [first integerValue];
                                 }
@@ -415,7 +455,19 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
             }
         }
         sqlite3_close(db);
-        { static int n=0; if (n<2) { n++; VNCLog(@"servers loaded: %lu", (unsigned long)out.count); } }
+        {
+            static int n=0;
+            if (n<2) {
+                n++;
+                NSInteger withPort = 0, withHost = 0;
+                for (VNCServer *sv in out) {
+                    if (sv.port > 0) withPort++;
+                    if (VNCHostLooksValid(sv.host)) withHost++;
+                }
+                VNCLog(@"servers loaded: %lu (withPort=%ld withValidHost=%ld)",
+                       (unsigned long)out.count, (long)withPort, (long)withHost);
+            }
+        }
     } @catch (NSException *e) {
         VNCLog(@"read servers exception: %@", e);
     }
@@ -810,7 +862,9 @@ static NSString *VNCNormText(NSString *t) {
     if (!t.length) return @"";
     NSMutableString *m = [t mutableCopy];
     NSArray *strip = @[ @" ", @"\u3000", @"-", @"－", @"—", @"–", @"_",
-                        @":", @"：", @",", @"，", @".", @"·" ];
+                        @":", @"：", @",", @"，", @".", @"·",
+                        @"•", @"●", @"·", @"《", @"》", @"(", @")", @"（", @"）",
+                        @"“", @"”", @"\"", @"'", @"\n" ];
     for (NSString *ch in strip) {
         NSRange r = [m rangeOfString:ch];
         while (r.location != NSNotFound) {
@@ -935,6 +989,16 @@ static void VNCRefreshMarks(void) {
                 }
             }
             if (hits.count == 0) continue;
+            {
+                static int hitLogN = 0;
+                if (hitLogN < 12) {
+                    hitLogN++;
+                    VNCLog(@"match "%@" -> %lu hits (first alias=%@ host=%@ port=%ld)",
+                           text, (unsigned long)hits.count,
+                           hits.firstObject.aliasName, hits.firstObject.host,
+                           (long)hits.firstObject.port);
+                }
+            }
 
             VNCServer *sv = hits.firstObject;
             BOOL ok = NO;
@@ -964,57 +1028,80 @@ static void VNCRefreshMarks(void) {
 // ============================================================================
 static BOOL gOCRRunning = NO;
 
-static UIImage *VNCSnapshotWindow(UIWindow *win) {
-    if (!win) return nil;
-    CGRect b = win.bounds;
-    if (b.size.width < 2 || b.size.height < 2) return nil;
-    // 法1：drawViewHierarchy
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = [UIScreen mainScreen].scale;
-    fmt.opaque = YES;
-    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:b format:fmt];
-    __block BOOL ok = NO;
-    UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        ok = [win drawViewHierarchyInRect:b afterScreenUpdates:YES];
-    }];
-    if (shot && ok) {
-        // 检查是否全黑
-        UIImage *thumb = shot;
+// 截屏：多次方案 + 每次结果记录
+//   1) drawViewHierarchyInRect:afterScreenUpdates:NO（不触发渲染回合，可连续调）
+//      若返回 NO 或全黑 → 2) presentationLayer renderInContext（拿当前显示帧）
+//   一次成功后就记住用哪种，下次优先用
+static int gShotMode = 0;   // 0 未定 / 1 drawViewHierarchy(NO) / 2 presentationLayer
+
+static UIImage *VNCBlankCheck(UIImage *shot, CGFloat w, CGFloat h) {
+    // 8x8 缩略图判断是否全黑（全黑就没意义）
+    @try {
         CGSize sz = CGSizeMake(8, 8);
         UIGraphicsImageRendererFormat *f2 = [UIGraphicsImageRendererFormat defaultFormat];
-        f2.scale = 1.0;
-        f2.opaque = YES;
+        f2.scale = 1.0; f2.opaque = YES;
         UIGraphicsImageRenderer *r2 = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:f2];
         UIImage *small = [r2 imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            [thumb drawInRect:CGRectMake(0, 0, 8, 8)];
+            [shot drawInRect:CGRectMake(0, 0, 8, 8)];
         }];
         unsigned char px[8 * 8 * 4] = {0};
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef c = CGBitmapContextCreate(px, 8, 8, 8, 32, cs,
-                                               kCGImageAlphaPremultipliedLast);
+        CGContextRef c = CGBitmapContextCreate(px, 8, 8, 8, 32, cs, kCGImageAlphaPremultipliedLast);
         CGContextDrawImage(c, CGRectMake(0, 0, 8, 8), small.CGImage);
         CGContextRelease(c);
         CGColorSpaceRelease(cs);
         int maxv = 0, sum = 0;
         for (int i = 0; i < 8 * 8 * 4; i++) { if (px[i] > maxv) maxv = px[i]; sum += px[i]; }
-        VNCLog(@"shot ok=%d size=%.0fx%.0f maxv=%d avg=%.0f", (int)ok, b.size.width, b.size.height, maxv, sum / 256.0);
-        if (maxv > 8) return shot;   // 不是全黑
-    } else {
-        VNCLog(@"shot method1 failed ok=%d", (int)ok);
-    }
-    // 法2：layer renderInContext
-    UIGraphicsBeginImageContextWithOptions(b.size, YES, 0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (ctx) {
-        @try { [win.layer renderInContext:ctx]; } @catch (NSException *e) {}
-    }
-    UIImage *shot2 = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    VNCLog(@"shot method2 -> %@", shot2 ? @"img" : @"nil");
-    return shot2;
+        VNCLog(@"shot size=%.0fx%.0f maxv=%d avg=%.0f", w, h, maxv, sum / 256.0);
+        return maxv > 8 ? shot : nil;
+    } @catch (NSException *e) { return nil; }
 }
 
-static NSInteger gOCRZeroStreak = 0;
+static UIImage *VNCSnapshotWindow(UIWindow *win) {
+    if (!win) return nil;
+    CGRect b = win.bounds;
+    if (b.size.width < 2 || b.size.height < 2) return nil;
+    CGFloat w = b.size.width, h = b.size.height;
+
+    // ---- 法1：drawViewHierarchy(afterScreenUpdates:NO) ----
+    if (gShotMode == 0 || gShotMode == 1) {
+        @try {
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = [UIScreen mainScreen].scale;
+            fmt.opaque = YES;
+            UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:b format:fmt];
+            __block BOOL ok = NO;
+            UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                ok = [win drawViewHierarchyInRect:b afterScreenUpdates:NO];
+            }];
+            if (shot && ok) {
+                UIImage *v = VNCBlankCheck(shot, w, h);
+                if (v) { gShotMode = 1; return v; }
+                VNCLog(@"shot method1 blank -> fallback");
+            } else {
+                VNCLog(@"shot method1 ok=%d -> fallback", (int)ok);
+            }
+        } @catch (NSException *e) { VNCLog(@"shot method1 ex: %@", e); }
+    }
+
+    // ---- 法2：presentationLayer renderInContext ----
+    if (gShotMode == 0 || gShotMode == 2) {
+        @try {
+            UIGraphicsBeginImageContextWithOptions(b.size, YES, 0);
+            CGContextRef ctx = UIGraphicsGetCurrentContext();
+            CALayer *pl = win.layer.presentationLayer ?: win.layer;
+            if (ctx) [pl renderInContext:ctx];
+            UIImage *shot2 = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+            if (shot2) {
+                UIImage *v = VNCBlankCheck(shot2, w, h);
+                if (v) { gShotMode = 2; return v; }
+                VNCLog(@"shot method2 blank");
+            }
+        } @catch (NSException *e) { VNCLog(@"shot method2 ex: %@", e); }
+    }
+    return nil;
+}
 
 static void VNCRunOCR(void) {
     if (gOCRRunning) return;
@@ -1231,6 +1318,18 @@ static void VNCInit(void) {
             VNCUpdateBar();
             VNCRunProbes();
             VNCReadActiveVPNHost();
+            // ★ 解密重试：构造函数里 transformer 可能还没注册（host 是乱码）
+            //   1.5s/3s/6s 各试一次；一旦 host 变成合法 IP → 重载 + 重探
+            for (NSNumber *msd in @[@1500, @3000, @6000]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)([msd doubleValue] * NSEC_PER_MSEC)),
+                               dispatch_get_main_queue(), ^{
+                    @try {
+                        VNCLog(@"decrypt retry @%.1fs", [msd doubleValue] / 1000.0);
+                        VNCReloadServers(NO);
+                    } @catch (NSException *e) {}
+                });
+            }
             // ★ 定时刷新标记：探测是异步的、列表滚动会换 label → 每 1.5 秒重定位
             [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
                 VNCRefreshMarks();
@@ -1250,30 +1349,7 @@ static void VNCInit(void) {
                 static NSNumber *lastSz = nil;
                 if (lastMt && [lastMt isEqualToDate:mt] && [lastSz isEqualToNumber:sz]) return;
                 lastMt = mt; lastSz = sz;
-                gQuietRead = YES;
-                NSArray *fresh = VNCReadServers();
-                gQuietRead = NO;
-                if (fresh.count != gServers.count) {
-                    VNCLog(@"server count changed: %lu -> %lu", (unsigned long)gServers.count, (unsigned long)fresh.count);
-                    gServers = [fresh mutableCopy] ?: [NSMutableArray array];
-                    gNameIndex = nil;
-                    VNCBuildNameIndex();
-                    VNCRunProbes();
-                } else {
-                    // 数量不变但 host 可能刚解出来 → 更新
-                    BOOL changed = NO;
-                    for (NSUInteger i = 0; i < fresh.count && i < gServers.count; i++) {
-                        VNCServer *a = gServers[i], *b = fresh[i];
-                        if (![a.host isEqualToString:b.host]) { changed = YES; break; }
-                    }
-                    if (changed) {
-                        VNCLog(@"server hosts changed -> reload");
-                        gServers = [fresh mutableCopy] ?: [NSMutableArray array];
-                        gNameIndex = nil;
-                        VNCBuildNameIndex();
-                        VNCRunProbes();
-                    }
-                }
+                if (VNCReloadServers(YES)) VNCLog(@"db changed -> reload");
             }];
         });
 

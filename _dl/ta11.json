@@ -1,0 +1,25 @@
+{
+  "total_count": 1,
+  "artifacts": [
+    {
+      "id": 17818065418,
+      "node_id": "MDg6QXJ0aWZhY3QxNzgxODA2NTQxOA==",
+      "name": "packages-1.0.0",
+      "size_in_bytes": 51969,
+      "url": "https://api.github.com/repos/liehuu/VPNNodeCheck/actions/artifacts/17818065418",
+      "archive_download_url": "https://api.github.com/repos/liehuu/VPNNodeCheck/actions/artifacts/17818065418/zip",
+      "expired": false,
+      "digest": "sha256:0d93c84b765add8ceef75e52801a2eea9530c7887b345975be45fce2d9853411",
+      "created_at": "2026-12-25T02:13:25Z",
+      "updated_at": "2026-12-25T02:13:25Z",
+      "expires_at": "2027-03-25T02:08:05Z",
+      "workflow_run": {
+        "id": 51706917961,
+        "repository_id": 1509942980,
+        "head_repository_id": 1509942980,
+        "head_branch": "main",
+        "head_sha": "7e79c9d6565fb19d2fa9f9bbbb8c348accc3357b"
+      }
+    }
+  ]
+}
