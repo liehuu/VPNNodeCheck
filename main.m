@@ -3,6 +3,7 @@
 #import <sqlite3.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Vision/Vision.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <string.h>
@@ -111,15 +112,18 @@ static NSString *VNCInitLogPath(void) {
 static id VNCDecryptHost(NSData *cipherData) {
     if (!cipherData) return nil;
     @try {
-        static Class gT = Nil;
-        static BOOL tried = NO;
-        if (!tried) {
-            tried = YES;
-            gT = [NSValueTransformer valueTransformerForName:@"CryptoStringTransformer"].class;
-            VNCLog(@"CryptoStringTransformer: %@", gT ? NSStringFromClass(gT) : @"(not found)");
-        }
-        if (!gT) return nil;
+        // ★ 不缓存失败：transformer 是 App 启动后才注册的，构造函数里太早
         id t = [NSValueTransformer valueTransformerForName:@"CryptoStringTransformer"];
+        if (!t) {
+            static BOOL once = NO;
+            if (!once) { once = YES; VNCLog(@"CryptoStringTransformer: (not found yet)"); }
+            return nil;
+        }
+        static BOOL logged_once = NO;
+        if (!logged_once) {
+            logged_once = YES;
+            VNCLog(@"CryptoStringTransformer: %@", NSStringFromClass([t class]));
+        }
         if (![t respondsToSelector:@selector(reverseTransformedValue:)]) return nil;
         id out = [t reverseTransformedValue:cipherData];
         if ([out isKindOfClass:[NSString class]]) return out;
@@ -540,6 +544,7 @@ typedef struct {
 
 static NSMutableArray<NSValue *> *gTextItems = nil;  // 存 VNCTextItem 的指针
 static NSMutableArray *gTextKeep = nil;              // 持有 id，避免释放
+static NSArray<NSDictionary *> *gOCRItems = nil;      // OCR 结果 @{text,x,y,w,h}
 
 static void VNCAddItem(id obj, CGRect frame, NSString *text, BOOL isView) {
     if (text.length == 0 || text.length > 80) return;
@@ -799,6 +804,25 @@ static void VNCRefreshMarks(void) {
             }
         }
 
+        // ★ OCR 来的文字（SwiftUI List 行）也参与匹配
+        NSMutableArray *ocrList = [NSMutableArray array];
+        @synchronized (gOCRItems) { if (gOCRItems) [ocrList addObjectsFromArray:gOCRItems]; }
+        // 把 OCR 项也塞进 gTextItems（同一套匹配逻辑），frame 用 OCR 坐标（window 坐标）
+        for (NSDictionary *od in ocrList) {
+            NSString *t = od[@"text"];
+            if (!t.length) continue;
+            CGRect fr = CGRectMake([od[@"x"] doubleValue], [od[@"y"] doubleValue],
+                                   [od[@"w"] doubleValue], [od[@"h"] doubleValue]);
+            // isView=YES 让后面的 CGRect 转换逻辑一致（OCR 是 window 坐标，跳过转换）
+            VNCTextItem *it = (VNCTextItem *)malloc(sizeof(VNCTextItem));
+            it->obj = nil;
+            it->frame = fr;
+            it->text = [t copy];
+            it->isView = YES;
+            NSValue *nv = [NSValue valueWithPointer:it];
+            [gTextItems addObject:nv];
+            [gTextKeep addObject:t];
+        }
         NSMutableArray *wanted = [NSMutableArray array];
         for (NSValue *v in gTextItems) {
             VNCTextItem *it = (VNCTextItem *)v.pointerValue;
@@ -826,10 +850,10 @@ static void VNCRefreshMarks(void) {
                         if (pv != nil) ok = [pv boolValue];
                     }
                     if (!VNCHostLooksValid(sv.host)) ok = (sv.delay > 0);
-                    // 把屏幕坐标转成 window 坐标（accessibilityFrame 已是屏幕坐标）
+                    // OCR/accessibility 都是屏幕坐标；window 全屏时二者相同
                     CGRect fr = it->frame;
                     if (CGRectIsEmpty(fr)) continue;
-                    CGRect wr = [win convertRect:fr fromWindow:nil];
+                    CGRect wr = fr;
                     // 无 key、❌ 不贴
                     if (!ok) break;
                     NSDictionary *d = @{
@@ -845,6 +869,67 @@ static void VNCRefreshMarks(void) {
         }
         VNCReconcileMarks(wanted);
     } @catch (NSException *e) {}
+}
+
+// ============================================================================
+// 3.7) OCR：SwiftUI List 行文字不进 accessibility 树（1.1.0 实测）
+//      → 对窗口截图，用 Vision 识别，拿到「文字 + 屏幕坐标」
+//      每 2 秒做一次（只在列表页做，切到别的页会自然没有匹配）
+// ============================================================================
+static BOOL gOCRRunning = NO;
+
+static NSString *VNCTextOfItem(NSDictionary *d) { return d[@"text"]; }
+
+static void VNCRunOCR(void) {
+    if (gOCRRunning) return;
+    gOCRRunning = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = nil;
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (!w.hidden && w.isKeyWindow) { win = w; break; }
+        }
+        if (!win) { gOCRRunning = NO; return; }
+        CGRect bounds = win.bounds;
+        UIGraphicsImageRenderer *r =
+            [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size];
+        UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [win drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
+        }];
+        if (!shot) { gOCRRunning = NO; return; }
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            @try {
+                VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+                req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+                req.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
+                req.usesLanguageCorrection = NO;
+                VNImageRequestHandler *h = [[VNImageRequestHandler alloc] initWithCGImage:shot.CGImage options:@{}];
+                NSError *err = nil;
+                if ([h performRequests:@[req] error:&err]) {
+                    NSMutableArray *arr = [NSMutableArray array];
+                    CGFloat W = shot.size.width, H = shot.size.height;
+                    for (VNRecognizedTextObservation *ob in req.results) {
+                        VNRecognizedText *top = [ob topCandidates:1].firstObject;
+                        if (!top || top.string.length == 0) continue;
+                        CGRect box = ob.boundingBox; // normalized, origin bottom-left
+                        CGFloat x = box.origin.x * W;
+                        CGFloat y = (1.0 - box.origin.y - box.size.height) * H;
+                        CGFloat w = box.size.width * W;
+                        CGFloat hh = box.size.height * H;
+                        [arr addObject:@{@"text": top.string,
+                                         @"x": @(x), @"y": @(y), @"w": @(w), @"h": @(hh)}];
+                    }
+                    @synchronized (gOCRItems) { gOCRItems = arr; }
+                    VNCLog(@"ocr items(%lu): %@", (unsigned long)arr.count,
+                           [[arr valueForKey:@"text"] componentsJoinedByString:@" | "]);
+                } else {
+                    VNCLog(@"ocr failed: %@", err);
+                }
+            } @catch (NSException *e) {
+                VNCLog(@"ocr exception: %@", e);
+            }
+            gOCRRunning = NO;
+        });
+    });
 }
 
 // ============================================================================
@@ -950,6 +1035,31 @@ static void VNCInit(void) {
             // ★ 定时刷新标记：探测是异步的、列表滚动会换 label → 每 1.5 秒重定位
             [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
                 VNCRefreshMarks();
+            }];
+            // ★ OCR 每 2 秒跑一次（列表页文字不在辅助功能树 → 只能识别）
+            [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+                VNCRunOCR();
+            }];
+            // ★ 每 4 秒重读一次 DB：列表/解密时机都可能晚于构造函数
+            [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:YES block:^(NSTimer *t) {
+                NSArray *fresh = VNCReadServers();
+                if (fresh.count != gServers.count) {
+                    VNCLog(@"server count changed: %lu -> %lu", (unsigned long)gServers.count, (unsigned long)fresh.count);
+                    gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+                    VNCRunProbes();
+                } else {
+                    // 数量不变但 host 可能刚解出来 → 更新
+                    BOOL changed = NO;
+                    for (NSUInteger i = 0; i < fresh.count && i < gServers.count; i++) {
+                        VNCServer *a = gServers[i], *b = fresh[i];
+                        if (![a.host isEqualToString:b.host]) { changed = YES; break; }
+                    }
+                    if (changed) {
+                        VNCLog(@"server hosts changed -> reload");
+                        gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+                        VNCRunProbes();
+                    }
+                }
             }];
         });
 
