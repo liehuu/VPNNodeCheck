@@ -161,6 +161,7 @@ static NSString *VNCSQLiteFindColumn(sqlite3 *db, const char *table,
 }
 
 static void VNCLogTables(sqlite3 *db) {
+    static BOOL done = NO; if (done) return; done = YES;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db,
             "SELECT name FROM sqlite_master WHERE type='table'", -1, &st, NULL) != SQLITE_OK)
@@ -175,6 +176,7 @@ static void VNCLogTables(sqlite3 *db) {
 }
 
 static void VNCLogAllColumns(sqlite3 *db, NSString *table) {
+    static BOOL done = NO; if (done) return; done = YES;
     NSString *q = [NSString stringWithFormat:@"SELECT name FROM PRAGMA_TABLE_INFO('%@')", table];
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) != SQLITE_OK) return;
@@ -284,7 +286,11 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                 @try { dec = [VNCDecryptHost(raw) copy]; } @catch (NSException *e) {}
                 if (dec.length) {
                     sv.host = dec;
-                    if (raw) VNCLog(@"host decrypted: %@ (%lu bytes)", dec, (unsigned long)raw.length);
+                    static int decLogN = 0;
+                    if (raw && decLogN < 3) {
+                        decLogN++;
+                        VNCLog(@"host decrypted: %@ (%lu bytes)", dec, (unsigned long)raw.length);
+                    }
                 } else {
                     // 解密失败：退回旧的 text 读法（乱码），保持现有逻辑不崩
                     const char *t = (const char *)sqlite3_column_text(st, i - 1);
@@ -373,7 +379,7 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
             }
         }
         sqlite3_close(db);
-        VNCLog(@"servers loaded: %lu", (unsigned long)out.count);
+        { static int n=0; if (n<2) { n++; VNCLog(@"servers loaded: %lu", (unsigned long)out.count); } }
     } @catch (NSException *e) {
         VNCLog(@"read servers exception: %@", e);
     }
@@ -482,19 +488,15 @@ static void VNCOnActiveVPNHost(NSString *host) {
     } @catch (NSException *e) {}
 }
 
+static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv);
+
+static NSArray<VNCServer *> *VNCSelectProbeTargets(void);
+
 static void VNCRunProbes(void) {
     if (gProbing) return;
     gProbing = YES;
-    NSArray *servers = gServers;
-    // ★ 按 ping 延迟从小到大排序：先测「看起来快」的，用户等得短
-    NSArray *sorted = [servers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
-        if (a.delay < 0 && b.delay < 0) return NSOrderedSame;
-        if (a.delay < 0) return NSOrderedDescending;
-        if (b.delay < 0) return NSOrderedAscending;
-        if (a.delay < b.delay) return NSOrderedAscending;
-        if (a.delay > b.delay) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
+    NSArray *servers = VNCSelectProbeTargets();
+    NSArray *sorted = servers;
     // ★ 并发上限 8：太多会拖慢/触发限流，太少太慢
     dispatch_semaphore_t sem = dispatch_semaphore_create(8);
     dispatch_group_t grp = dispatch_group_create();
@@ -880,21 +882,69 @@ static BOOL gOCRRunning = NO;
 
 static NSString *VNCTextOfItem(NSDictionary *d) { return d[@"text"]; }
 
+static UIImage *VNCSnapshotWindow(UIWindow *win) {
+    if (!win) return nil;
+    CGRect b = win.bounds;
+    if (b.size.width < 2 || b.size.height < 2) return nil;
+    // 法1：drawViewHierarchy
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat format];
+    fmt.scale = [UIScreen mainScreen].scale;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:b format:fmt];
+    __block BOOL ok = NO;
+    UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        ok = [win drawViewHierarchyInRect:b afterScreenUpdates:NO];
+    }];
+    if (shot && ok) {
+        // 检查是否全黑
+        UIImage *thumb = shot;
+        CGSize sz = CGSizeMake(8, 8);
+        UIGraphicsImageRendererFormat *f2 = [UIGraphicsImageRendererFormat format];
+        f2.scale = 1.0;
+        f2.opaque = YES;
+        UIGraphicsImageRenderer *r2 = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:f2];
+        UIImage *small = [r2 imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [thumb drawInRect:CGRectMake(0, 0, 8, 8)];
+        }];
+        unsigned char px[8 * 8 * 4] = {0};
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef c = CGBitmapContextCreate(px, 8, 8, 8, 32, cs,
+                                               kCGImageAlphaPremultipliedLast);
+        CGContextDrawImage(c, CGRectMake(0, 0, 8, 8), small.CGImage);
+        CGContextRelease(c);
+        CGColorSpaceRelease(cs);
+        int maxv = 0, sum = 0;
+        for (int i = 0; i < 8 * 8 * 4; i++) { if (px[i] > maxv) maxv = px[i]; sum += px[i]; }
+        VNCLog(@"shot ok=%d size=%.0fx%.0f maxv=%d avg=%.0f", (int)ok, b.size.width, b.size.height, maxv, sum / 256.0);
+        if (maxv > 8) return shot;   // 不是全黑
+    } else {
+        VNCLog(@"shot method1 failed ok=%d", (int)ok);
+    }
+    // 法2：layer renderInContext
+    UIGraphicsBeginImageContextWithOptions(b.size, YES, 0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        @try { [win.layer renderInContext:ctx]; } @catch (NSException *e) {}
+    }
+    UIImage *shot2 = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    VNCLog(@"shot method2 -> %@", shot2 ? @"img" : @"nil");
+    return shot2;
+}
+
 static void VNCRunOCR(void) {
     if (gOCRRunning) return;
     gOCRRunning = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *win = nil;
+        // 选最大的可见 window（可能多个）
+        UIWindow *win = nil; CGFloat best = 0;
         for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (!w.hidden && w.isKeyWindow) { win = w; break; }
+            if (!w || w.hidden || w.alpha <= 0) continue;
+            CGFloat a = w.bounds.size.width * w.bounds.size.height;
+            if (a > best) { best = a; win = w; }
         }
         if (!win) { gOCRRunning = NO; return; }
-        CGRect bounds = win.bounds;
-        UIGraphicsImageRenderer *r =
-            [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size];
-        UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            [win drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
-        }];
+        UIImage *shot = VNCSnapshotWindow(win);
         if (!shot) { gOCRRunning = NO; return; }
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             @try {
@@ -910,7 +960,7 @@ static void VNCRunOCR(void) {
                     for (VNRecognizedTextObservation *ob in req.results) {
                         VNRecognizedText *top = [ob topCandidates:1].firstObject;
                         if (!top || top.string.length == 0) continue;
-                        CGRect box = ob.boundingBox; // normalized, origin bottom-left
+                        CGRect box = ob.boundingBox;
                         CGFloat x = box.origin.x * W;
                         CGFloat y = (1.0 - box.origin.y - box.size.height) * H;
                         CGFloat w = box.size.width * W;
@@ -935,6 +985,56 @@ static void VNCRunOCR(void) {
 // ============================================================================
 // 4) 顶部浮层 UI
 // ============================================================================
+// ★ 探测范围：1321 条全测太慢（也打爆日志）。
+//   1) 屏幕可见的（有名字匹配）→ 必测
+//   2) 其余按 delay 排序取前 N（N=40）→ 防止用户滚动时没结果
+static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
+    NSMutableArray *targets = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    // 1) 屏幕可见
+    @try {
+        if (gServers.count) {
+            NSMutableArray *visTexts = [NSMutableArray array];
+            for (NSValue *v in gTextItems) {
+                VNCTextItem *it = (VNCTextItem *)v.pointerValue;
+                if (it->text.length) [visTexts addObject:it->text];
+            }
+            @synchronized (gOCRItems) {
+                for (NSDictionary *od in gOCRItems) if (od[@"text"]) [visTexts addObject:od[@"text"]];
+            }
+            for (VNCServer *sv in gServers) {
+                BOOL hit = NO;
+                for (NSString *t in visTexts) {
+                    if (sv.aliasName.length && [t isEqualToString:sv.aliasName]) { hit = YES; break; }
+                    if (sv.clusterName.length && [t isEqualToString:sv.clusterName]) { hit = YES; break; }
+                    for (NSString *c in VNCNameCandidates(sv)) {
+                        if (c.length >= 2 && [t isEqualToString:c]) { hit = YES; break; }
+                        if (c.length >= 3 && [t containsString:c]) { hit = YES; break; }
+                    }
+                    if (hit) break;
+                }
+                if (hit) { [targets addObject:sv]; [seen addObject:sv.host]; }
+            }
+        }
+    } @catch (NSException *e) {}
+
+    // 2) 按 delay 排序取前 40
+    NSArray *sorted = [gServers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
+        if (a.delay < 0 && b.delay < 0) return NSOrderedSame;
+        if (a.delay < 0) return NSOrderedDescending;
+        if (b.delay < 0) return NSOrderedAscending;
+        if (a.delay < b.delay) return NSOrderedAscending;
+        if (a.delay > b.delay) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (VNCServer *sv in sorted) {
+        if (targets.count >= 40) break;
+        [targets addObject:sv];
+        [seen addObject:sv.host];
+    }
+    return targets;
+}
+
 static void VNCInstallBar(UIWindow *window) {
     if (!window || gBar) return;
     @try {
