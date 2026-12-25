@@ -473,27 +473,104 @@ static BOOL VNCPortIsUDP(NSInteger port) {
     return port == 500 || port == 1194 || port == 4500 || port == 1701;
 }
 
-// UDP 探测：connect() 让内核绑定对端；write 后看 poll 是否可写（ICMP 端口不可达会变 POLLERR）
-// UDP 探测：发协议探测包，等对端回包 → 收到就算通
-//   1194 → OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2 (0x38)，服务端必回 0x40
-//   500  → IKEv2 ISAKMP header (28 bytes)，服务端必回（NO_PROPOSAL/INVALID_SYNTAX 也算响应）
-// 其他 → 随便一个字节
+// 写一个 16 位大端
+static void VNCPut16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void VNCPut32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+// 合法 IKEv2 SA_INIT（带 SA + KE + Nonce 三个 payload）
+//   服务端收到必回 IKE_SA_INIT response（或 NO_PROPOSAL）→ 拿到回包就算通
+static int VNCBuildIKEv2SAInit(uint8_t *buf, size_t cap) {
+    if (cap < 256) return 0;
+    memset(buf, 0, 256);
+    // ---- ISAKMP header (28 bytes) ----
+    for (int i = 0; i < 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);  // initiator SPI
+    buf[16] = 0x21;      // next payload = SA (33)
+    buf[17] = 0x20;      // version IKEv2
+    buf[18] = 0x22;      // exchange type = IKE_SA_INIT (34)
+    buf[19] = 0x08;      // flags = initiator
+    VNCPut32(buf + 20, 0);           // message id = 0
+    // length 稍后填
+
+    int off = 28;
+
+    // ---- SA payload (next=KE(34), critical=0, reserved, length) ----
+    //   proposal: last=0, reserved, length, num=1, protocol_id=1(IKE), spi_size=0, num_trans=1
+    //   transform: last=1, reserved, length, type=1(ENCR), id=12(AES-CBC), keylen attr
+    int sa_start = off;
+    buf[off + 0] = 0x22;  // next payload = KE (34)
+    buf[off + 1] = 0x00;  // critical
+    buf[off + 2] = 0x00;
+    buf[off + 3] = 0x00;
+    off += 4;
+    // proposal
+    buf[off + 0] = 0x00;  // last proposal
+    buf[off + 1] = 0x00;
+    buf[off + 2] = 0x00; buf[off + 3] = 0x00;   // proposal length（稍后填）
+    buf[off + 4] = 0x01;  // num proposals
+    buf[off + 5] = 0x01;  // protocol = IKE
+    buf[off + 6] = 0x00;  // SPI size
+    buf[off + 7] = 0x01;  // num transforms
+    int prop_start = off;
+    off += 8;
+    // transform: ENCR AES-CBC(12) keylen=256
+    buf[off + 0] = 0x00;  // last transform (this is last)
+    buf[off + 1] = 0x00;
+    VNCPut16(buf + off + 2, 8 + 4 + 4);   // transform length = 16
+    buf[off + 4] = 0x01;  // type = ENCR
+    buf[off + 5] = 0x00;
+    VNCPut16(buf + off + 6, 12);          // transform id = AES-CBC (12)
+    VNCPut16(buf + off + 8, 0x800E);      // attribute type = key length (0x800E)
+    VNCPut16(buf + off + 10, 256);        // 256 bits
+    off += 12;
+    VNCPut16(buf + prop_start + 2, (uint16_t)(off - prop_start));  // proposal length
+    VNCPut16(buf + sa_start + 2, (uint16_t)(off - sa_start));      // SA payload length
+
+    // ---- KE payload (next=Nonce(40), critical=0, length=4+4+128) ----
+    int ke_start = off;
+    buf[off + 0] = 0x28;  // next payload = Nonce (40)
+    buf[off + 1] = 0x00;
+    VNCPut16(buf + off + 2, 4 + 4 + 128);
+    VNCPut16(buf + off + 4, 14);          // DH group = MODP_2048 (14)
+    VNCPut16(buf + off + 6, 0);
+    for (int i = 0; i < 128; i++) buf[off + 8 + i] = (uint8_t)(arc4random() & 0xff);
+    off += 4 + 4 + 128;
+
+    // ---- Nonce payload (next=0, length=4+16) ----
+    int nonce_start = off;
+    buf[off + 0] = 0x00;
+    buf[off + 1] = 0x00;
+    VNCPut16(buf + off + 2, 4 + 16);
+    for (int i = 0; i < 16; i++) buf[off + 4 + i] = (uint8_t)(arc4random() & 0xff);
+    off += 4 + 16;
+
+    VNCPut32(buf + 24, (uint32_t)off);    // total length
+    return off;
+}
+
+// 合法 OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2
+//   0x38 | session_id(8) | ack_len(1)=0 | packet_id(4)=0 | tls_payload_len(1)=0
+static int VNCBuildOpenVPNReset(uint8_t *buf, size_t cap) {
+    if (cap < 16) return 0;
+    memset(buf, 0, 16);
+    buf[0] = 0x38;
+    for (int i = 1; i <= 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);
+    buf[9] = 0;                        // ack_len = 0
+    buf[10] = 0; buf[11] = 0; buf[12] = 0; buf[13] = 0;   // packet_id = 0
+    buf[14] = 0;                       // tls_payload_len = 0
+    return 15;
+}
+
+// 探测包：500/4500 → IKEv2 SA_INIT；1194 → OpenVPN reset；其他 → 1 字节
 static int VNCBuildUDPProbePacket(NSInteger port, uint8_t *buf, size_t cap) {
     memset(buf, 0, cap);
-    if (port == 1194) {
-        buf[0] = 0x38;                       // opcode P_CONTROL_HARD_RESET_CLIENT_V2
-        for (int i = 1; i <= 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);  // session id
-        // ack_len(1)=0 + packet_id(4)=0 → 总长 14
-        return 14;
-    }
     if (port == 500 || port == 4500) {
-        for (int i = 0; i < 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);   // initiator SPI
-        buf[16] = 0x21;      // next payload = SA (33)
-        buf[17] = 0x20;      // version IKEv2
-        buf[18] = 0x22;      // exchange type = IKE_SA_INIT (34)
-        buf[19] = 0x08;      // ★ flags: initiator（原来写的 0x00，服务端会当非法包丢掉）
-        buf[24] = 0; buf[25] = 0; buf[26] = 0; buf[27] = 28;  // length = 28
-        return 28;
+        return VNCBuildIKEv2SAInit(buf, cap);
+    }
+    if (port == 1194) {
+        return VNCBuildOpenVPNReset(buf, cap);
     }
     buf[0] = 0x55;
     return 1;
@@ -518,37 +595,41 @@ static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
         int r = connect(fd, p->ai_addr, p->ai_addrlen);
         if (r < 0 && errno != EINPROGRESS) { close(fd); continue; }
 
-        uint8_t pkt[64];
+        uint8_t pkt[512];
         size_t plen = (size_t)VNCBuildUDPProbePacket(port, pkt, sizeof(pkt));
-        ssize_t w = send(fd, pkt, plen, 0);
-        {
-            static int dbgN = 0;
-            if (dbgN < 6) {
-                dbgN++;
-                VNCLog(@"udp dbg %@:%ld send=%ld plen=%zu errno=%d",
-                       host, (long)port, (long)w, plen, errno);
+        // 发两次（UDP 丢包 + 有的服务端只回第二次）：间隔 0.25s
+        for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+            ssize_t w = send(fd, pkt, plen, 0);
+            if (attempt == 0) {
+                static int dbgN = 0;
+                if (dbgN < 6) {
+                    dbgN++;
+                    VNCLog(@"udp dbg %@:%ld send=%ld plen=%zu errno=%d",
+                           host, (long)port, (long)w, plen, errno);
+                }
             }
-        }
-        if (w < 0) { close(fd); continue; }
+            if (w < 0) break;
 
-        // 等回包 / ICMP
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeoutSec * 1000);
-        if (pr > 0) {
-            if (pfd.revents & POLLERR) {
-                ok = NO;        // ICMP 端口不可达 → 服务没开
-                static int eN = 0; if (eN < 3) { eN++; VNCLog(@"udp dbg %@:%ld POLLERR", host, (long)port); }
-            } else if (pfd.revents & POLLIN) {
-                uint8_t rb[1024];
-                ssize_t n = recv(fd, rb, sizeof(rb), 0);
-                if (n > 0) {
-                    ok = YES;    // 收到回包 → 端口活着
-                    static int rN = 0;
-                    if (rN < 6) { rN++; VNCLog(@"udp reply %@:%ld n=%ld first=0x%02x",
-                                                host, (long)port, (long)n, rb[0]); }
+            int waitMs = attempt == 0 ? 400 : timeoutSec * 1000;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, waitMs);
+            if (pr > 0) {
+                if (pfd.revents & POLLERR) {
+                    ok = NO;        // ICMP 端口不可达 → 服务没开
+                    static int eN = 0; if (eN < 3) { eN++; VNCLog(@"udp dbg %@:%ld POLLERR", host, (long)port); }
+                    break;          // 明确不可达 → 不用再试
+                } else if (pfd.revents & POLLIN) {
+                    uint8_t rb[1024];
+                    ssize_t n = recv(fd, rb, sizeof(rb), 0);
+                    if (n > 0) {
+                        ok = YES;    // 收到回包 → 端口活着
+                        static int rN = 0;
+                        if (rN < 6) { rN++; VNCLog(@"udp reply %@:%ld n=%ld first=0x%02x",
+                                                    host, (long)port, (long)n, rb[0]); }
+                    }
                 }
             }
         }
