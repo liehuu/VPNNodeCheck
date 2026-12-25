@@ -887,7 +887,7 @@ static UIImage *VNCSnapshotWindow(UIWindow *win) {
     CGRect b = win.bounds;
     if (b.size.width < 2 || b.size.height < 2) return nil;
     // 法1：drawViewHierarchy
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat format];
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = [UIScreen mainScreen].scale;
     fmt.opaque = YES;
     UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:b format:fmt];
@@ -899,7 +899,7 @@ static UIImage *VNCSnapshotWindow(UIWindow *win) {
         // 检查是否全黑
         UIImage *thumb = shot;
         CGSize sz = CGSizeMake(8, 8);
-        UIGraphicsImageRendererFormat *f2 = [UIGraphicsImageRendererFormat format];
+        UIGraphicsImageRendererFormat *f2 = [UIGraphicsImageRendererFormat defaultFormat];
         f2.scale = 1.0;
         f2.opaque = YES;
         UIGraphicsImageRenderer *r2 = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:f2];
