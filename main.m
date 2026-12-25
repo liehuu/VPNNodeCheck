@@ -658,6 +658,9 @@ static NSUInteger gProbeBatch = 100;             // 每批条数
 static BOOL gBatchProbing = NO;                  // 本批在跑
 
 static void VNCUpdateBar(void);
+static void VNCPanelRefresh(void);
+static void VNCPanelOpen(UIWindow *win);
+static void VNCPanelClose(void);
 
 static void VNCOnActiveVPNHost(NSString *host) {
     if (host.length == 0) return;
