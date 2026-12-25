@@ -239,29 +239,6 @@ static BOOL VNCHostLooksValid(NSString *host);
 static void VNCBuildNameIndex(void);
 static void VNCRunProbes(void);
 
-// 重读 DB 并重载（静默）；返回 YES 表示 gServers 变了
-static BOOL VNCReloadServers(BOOL quiet) {
-    BOOL wasQuiet = gQuietRead;
-    if (quiet) gQuietRead = YES;
-    NSArray *fresh = VNCReadServers();
-    gQuietRead = wasQuiet;
-    if (fresh.count == 0) return NO;
-    BOOL changed = NO;
-    if (fresh.count != gServers.count) changed = YES;
-    else {
-        for (NSUInteger i = 0; i < fresh.count; i++) {
-            VNCServer *a = gServers[i], *b = fresh[i];
-            if (![a.host isEqualToString:b.host] || a.port != b.port) { changed = YES; break; }
-        }
-    }
-    if (!changed) return NO;
-    gServers = [fresh mutableCopy] ?: [NSMutableArray array];
-    gNameIndex = nil;
-    VNCBuildNameIndex();
-    VNCRunProbes();
-    return YES;
-}
-
 static NSArray<VNCServer *> *VNCReadServers(void) {
     NSMutableArray *out = [NSMutableArray array];
     @try {
@@ -901,6 +878,30 @@ static void VNCBuildNameIndex(void) {
     VNCLog(@"name index: %lu keys", (unsigned long)d.count);
 }
 
+// 重读 DB 并重载（静默）；返回 YES 表示 gServers 变了
+static BOOL VNCReloadServers(BOOL quiet) {
+    BOOL wasQuiet = gQuietRead;
+    if (quiet) gQuietRead = YES;
+    NSArray *fresh = VNCReadServers();
+    gQuietRead = wasQuiet;
+    if (fresh.count == 0) return NO;
+    BOOL changed = NO;
+    if (fresh.count != gServers.count) changed = YES;
+    else {
+        for (NSUInteger i = 0; i < fresh.count; i++) {
+            VNCServer *a = gServers[i], *b = fresh[i];
+            if (![a.host isEqualToString:b.host] || a.port != b.port) { changed = YES; break; }
+        }
+    }
+    if (!changed) return NO;
+    gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+    gNameIndex = nil;
+    VNCBuildNameIndex();
+    VNCRunProbes();
+    return YES;
+}
+
+
 // 判断 host 是否像正常的 IP / 域名（加密后的乱码不是）
 static BOOL VNCHostLooksValid(NSString *host) {
     if (!host.length || host.length > 60) return NO;
@@ -993,7 +994,7 @@ static void VNCRefreshMarks(void) {
                 static int hitLogN = 0;
                 if (hitLogN < 12) {
                     hitLogN++;
-                    VNCLog(@"match "%@" -> %lu hits (first alias=%@ host=%@ port=%ld)",
+                    VNCLog(@"match \"%@\" -> %lu hits (first alias=%@ host=%@ port=%ld)",
                            text, (unsigned long)hits.count,
                            hits.firstObject.aliasName, hits.firstObject.host,
                            (long)hits.firstObject.port);
@@ -1102,6 +1103,8 @@ static UIImage *VNCSnapshotWindow(UIWindow *win) {
     }
     return nil;
 }
+
+static NSInteger gOCRZeroStreak = 0;
 
 static void VNCRunOCR(void) {
     if (gOCRRunning) return;
