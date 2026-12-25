@@ -46,6 +46,27 @@
 static NSString *gLogPath = nil;
 
 static BOOL VNCAppend(const char *path, const char *line) {
+    // ★ 日志上限 512KB：超过就截断，只保留最后 200 行
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *ps = [NSString stringWithUTF8String:path];
+        NSDictionary *st = [fm attributesOfItemAtPath:ps error:nil];
+        if (st && [st[NSFileSize] unsignedLongLongValue] > 512 * 1024) {
+            NSString *all = [NSString stringWithContentsOfFile:ps
+                                                     encoding:NSUTF8StringEncoding
+                                                        error:nil];
+            if (all.length) {
+                NSArray *lines = [all componentsSeparatedByString:@"\n"];
+                NSUInteger n = lines.count;
+                if (n > 200) {
+                    all = [[lines subarrayWithRange:NSMakeRange(n - 200, 200)]
+                           componentsJoinedByString:@"\n"];
+                }
+                [all writeToFile:ps atomically:YES
+                        encoding:NSUTF8StringEncoding error:nil];
+            }
+        }
+    } @catch (NSException *e) {}
     FILE *f = fopen(path, "a");
     if (!f) return NO;
     fprintf(f, "%s\n", line);
@@ -191,26 +212,33 @@ static void VNCLogAllColumns(sqlite3 *db, NSString *table) {
     VNCLog(@"cols of %@: %@", table, [cs componentsJoinedByString:@" | "]);
 }
 
+static BOOL gQuietRead = NO;   // true：重读时静默（不打日志）
+
+// 找 ServersModel.sqlite 路径（和 App 同容器）
+static NSString *VNCFindDBPath(void) {
+    static NSString *cached = nil;
+    if (cached.length) return cached;
+    for (NSNumber *nd in @[@(NSApplicationSupportDirectory),
+                           @(NSDocumentDirectory)]) {
+        NSArray *dirs = NSSearchPathForDirectoriesInDomains(
+            (NSSearchPathDirectory)[nd integerValue], NSUserDomainMask, YES);
+        if (!dirs.count) continue;
+        NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
+        for (NSString *rel in e) {
+            if ([rel hasSuffix:@"ServersModel.sqlite"]) {
+                cached = [dirs[0] stringByAppendingPathComponent:rel];
+                return cached;
+            }
+        }
+    }
+    return nil;
+}
+
 static NSArray<VNCServer *> *VNCReadServers(void) {
     NSMutableArray *out = [NSMutableArray array];
     @try {
-        // 找 sqlite 路径
-        NSString *sqlitePath = nil;
-        for (NSNumber *nd in @[@(NSApplicationSupportDirectory),
-                               @(NSDocumentDirectory)]) {
-            NSArray *dirs = NSSearchPathForDirectoriesInDomains(
-                (NSSearchPathDirectory)[nd integerValue], NSUserDomainMask, YES);
-            if (!dirs.count) continue;
-            NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
-            for (NSString *rel in e) {
-                if ([rel hasSuffix:@"ServersModel.sqlite"]) {
-                    sqlitePath = [dirs[0] stringByAppendingPathComponent:rel];
-                    break;
-                }
-            }
-            if (sqlitePath) break;
-        }
-        VNCLog(@"sqlite path: %@", sqlitePath ?: @"(nil)");
+        NSString *sqlitePath = VNCFindDBPath();
+        if (!gQuietRead) VNCLog(@"sqlite path: %@", sqlitePath ?: @"(nil)");
         if (!sqlitePath) return out;
 
         sqlite3 *db = NULL;
@@ -240,8 +268,8 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
             }
         }
         if (!table) { VNCLog(@"no server table found"); sqlite3_close(db); return out; }
-        VNCLog(@"table: %@", table);
-        VNCLogAllColumns(db, table);
+        if (!gQuietRead) VNCLog(@"table: %@", table);
+        if (!gQuietRead) VNCLogAllColumns(db, table);
 
         // 找需要的列
         NSString *cHost = VNCSQLiteFindColumn(db, table.UTF8String, "ZHOST");
@@ -254,7 +282,7 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
         NSString *cPK = VNCSQLiteFindColumn(db, table.UTF8String, "Z_PK");
         NSString *cNumber = VNCSQLiteFindColumn(db, table.UTF8String, "ZNUMBER");
         NSString *cSrvNumber = VNCSQLiteFindColumn(db, table.UTF8String, "ZSERVERNUMBER");
-        VNCLog(@"cols: host=%@ cluster=%@ delay=%@ alias=%@ pk=%@",
+        if (!gQuietRead) VNCLog(@"cols: host=%@ cluster=%@ delay=%@ alias=%@ pk=%@",
                cHost, cCluster, cDelay, cAlias, cPK);
 
         NSMutableString *q = [NSMutableString stringWithFormat:@"SELECT "];
@@ -335,16 +363,16 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                 }
                 sqlite3_finalize(st2);
             }
-            VNCLog(@"service table: %@", svcTable ?: @"(none)");
+            if (!gQuietRead) VNCLog(@"service table: %@", svcTable ?: @"(none)");
             if (svcTable) {
-                VNCLogAllColumns(db, svcTable);
+                if (!gQuietRead) VNCLogAllColumns(db, svcTable);
                 NSString *cPorts = VNCSQLiteFindColumn(db, svcTable.UTF8String, "ZPORTS");
                 NSString *cFK = nil;
                 for (NSString *cand in @[@"ZSERVER", @"ZSERVERS", @"ZVPNSERVER"]) {
                     cFK = VNCSQLiteFindColumn(db, svcTable.UTF8String, cand.UTF8String);
                     if (cFK) break;
                 }
-                VNCLog(@"svc cols: ports=%@ fk=%@", cPorts, cFK);
+                if (!gQuietRead) VNCLog(@"svc cols: ports=%@ fk=%@", cPorts, cFK);
                 if (cPorts && cFK) {
                     NSString *qs = [NSString stringWithFormat:@"SELECT %@,%@ FROM %@", cFK, cPorts, svcTable];
                     sqlite3_stmt *st3 = NULL;
@@ -358,7 +386,7 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                             NSData *raw = [NSData dataWithBytes:blob length:bytes];
                             if (once < 2) {
                                 once++;
-                                VNCLog(@"ports raw(%lu bytes) head=%@", (unsigned long)bytes,
+                                if (!gQuietRead) VNCLog(@"ports raw(%lu bytes) head=%@", (unsigned long)bytes,
                                        [raw subdataWithRange:NSMakeRange(0, MIN((NSUInteger)24, (NSUInteger)bytes))]);
                             }
                             NSArray *arr = nil;
@@ -1211,9 +1239,20 @@ static void VNCInit(void) {
             [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
                 VNCRunOCR();
             }];
-            // ★ 每 4 秒重读一次 DB：列表/解密时机都可能晚于构造函数
+            // ★ 每 4 秒检查 DB 文件是否变化（mtime/size），变了才重读（静默读）
             [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:YES block:^(NSTimer *t) {
+                NSString *dbPath = VNCFindDBPath();
+                if (!dbPath) return;
+                NSDictionary *st = [[NSFileManager defaultManager] attributesOfItemAtPath:dbPath error:nil];
+                NSDate *mt = st[NSFileModificationDate];
+                NSNumber *sz = st[NSFileSize];
+                static NSDate *lastMt = nil;
+                static NSNumber *lastSz = nil;
+                if (lastMt && [lastMt isEqualToDate:mt] && [lastSz isEqualToNumber:sz]) return;
+                lastMt = mt; lastSz = sz;
+                gQuietRead = YES;
                 NSArray *fresh = VNCReadServers();
+                gQuietRead = NO;
                 if (fresh.count != gServers.count) {
                     VNCLog(@"server count changed: %lu -> %lu", (unsigned long)gServers.count, (unsigned long)fresh.count);
                     gServers = [fresh mutableCopy] ?: [NSMutableArray array];
@@ -1230,6 +1269,8 @@ static void VNCInit(void) {
                     if (changed) {
                         VNCLog(@"server hosts changed -> reload");
                         gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+                        gNameIndex = nil;
+                        VNCBuildNameIndex();
                         VNCRunProbes();
                     }
                 }
