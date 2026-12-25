@@ -488,10 +488,10 @@ static int VNCBuildUDPProbePacket(NSInteger port, uint8_t *buf, size_t cap) {
     }
     if (port == 500 || port == 4500) {
         for (int i = 0; i < 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);   // initiator SPI
-        buf[16] = 0x21;      // next payload = IKEv2 IKE_SA_INIT (34 = 0x22；0x21 是 SA 的简化，服务端仍会回)
-        buf[17] = 0x20;      // IKEv2
-        buf[18] = 0x22;      // exchange type = IKE_SA_INIT
-        buf[19] = 0x00;
+        buf[16] = 0x21;      // next payload = SA (33)
+        buf[17] = 0x20;      // version IKEv2
+        buf[18] = 0x22;      // exchange type = IKE_SA_INIT (34)
+        buf[19] = 0x08;      // ★ flags: initiator（原来写的 0x00，服务端会当非法包丢掉）
         buf[24] = 0; buf[25] = 0; buf[26] = 0; buf[27] = 28;  // length = 28
         return 28;
     }
@@ -521,6 +521,14 @@ static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
         uint8_t pkt[64];
         size_t plen = (size_t)VNCBuildUDPProbePacket(port, pkt, sizeof(pkt));
         ssize_t w = send(fd, pkt, plen, 0);
+        {
+            static int dbgN = 0;
+            if (dbgN < 6) {
+                dbgN++;
+                VNCLog(@"udp dbg %@:%ld send=%ld plen=%zu errno=%d",
+                       host, (long)port, (long)w, plen, errno);
+            }
+        }
         if (w < 0) { close(fd); continue; }
 
         // 等回包 / ICMP
@@ -532,10 +540,16 @@ static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
         if (pr > 0) {
             if (pfd.revents & POLLERR) {
                 ok = NO;        // ICMP 端口不可达 → 服务没开
+                static int eN = 0; if (eN < 3) { eN++; VNCLog(@"udp dbg %@:%ld POLLERR", host, (long)port); }
             } else if (pfd.revents & POLLIN) {
                 uint8_t rb[1024];
                 ssize_t n = recv(fd, rb, sizeof(rb), 0);
-                if (n > 0) ok = YES;    // 收到回包 → 端口活着
+                if (n > 0) {
+                    ok = YES;    // 收到回包 → 端口活着
+                    static int rN = 0;
+                    if (rN < 6) { rN++; VNCLog(@"udp reply %@:%ld n=%ld first=0x%02x",
+                                                host, (long)port, (long)n, rb[0]); }
+                }
             }
         }
         close(fd);
@@ -658,6 +672,72 @@ static void VNCOnActiveVPNHost(NSString *host) {
 
 static NSArray<VNCServer *> *VNCSelectProbeTargets(void);
 
+// 网络基准诊断：UDP 出站对不对（8.8.8.8:53 发 DNS query 必回）/ TCP 出站对不对
+//   如果基准也 FAIL → 网络/UDP 被限制，探测结论不可信
+static void VNCNetBaseline(void) {
+    @try {
+        // ---- TCP：8.8.8.8:443 ----
+        BOOL tcpOK = NO;
+        {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd >= 0) {
+                int flags = fcntl(fd, F_GETFL, 0);
+                fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons(443);
+                inet_pton(AF_INET, "8.8.8.8", &sa.sin_addr);
+                int r = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+                if (r == 0) tcpOK = YES;
+                else if (errno == EINPROGRESS) {
+                    struct pollfd pf; pf.fd = fd; pf.events = POLLOUT; pf.revents = 0;
+                    if (poll(&pf, 1, 2000) > 0) {
+                        int soErr = 0; socklen_t l = sizeof(soErr);
+                        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &l);
+                        if (soErr == 0) tcpOK = YES;
+                    }
+                }
+                close(fd);
+            }
+        }
+        VNCLog(@"net baseline: tcp 8.8.8.8:443 -> %@", tcpOK ? @"OK" : @"FAIL");
+
+        // ---- UDP：8.8.8.8:53 发一个 DNS query ----
+        BOOL udpOK = NO;
+        {
+            int fd = socket(AF_INET, SOCK_DGRAM, 0);
+            if (fd >= 0) {
+                struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons(53);
+                inet_pton(AF_INET, "8.8.8.8", &sa.sin_addr);
+                connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+                uint8_t q[64]; memset(q, 0, sizeof(q));
+                q[0]=0xab; q[1]=0xcd;      // id
+                q[2]=0x01; q[3]=0x00;      // RD
+                q[4]=0; q[5]=1;            // QDCOUNT=1
+                int p2 = 12;
+                // "a.com" → 1'a' 3'com' 0
+                q[p2++]=1; q[p2++]='a';
+                q[p2++]=3; q[p2++]='c'; q[p2++]='o'; q[p2++]='m'; q[p2++]=0;
+                q[p2++]=0; q[p2++]=1;      // QTYPE A
+                q[p2++]=0; q[p2++]=1;      // QCLASS IN
+                ssize_t w = send(fd, q, p2, 0);
+                if (w > 0) {
+                    struct pollfd pf; pf.fd = fd; pf.events = POLLIN; pf.revents = 0;
+                    if (poll(&pf, 1, 2000) > 0 && (pf.revents & POLLIN)) {
+                        uint8_t rb[512];
+                        ssize_t n = recv(fd, rb, sizeof(rb), 0);
+                        if (n > 0) { udpOK = YES; }
+                    }
+                }
+                close(fd);
+            }
+        }
+        VNCLog(@"net baseline: udp 8.8.8.8:53 -> %@", udpOK ? @"OK" : @"FAIL");
+    } @catch (NSException *e) {}
+}
+
 static void VNCRunProbes(void) {
     if (gProbing) { gProbePending = YES; return; }   // ★ 中途要重跑 → 挂起等本轮结束
     gProbing = YES;
@@ -669,7 +749,7 @@ static void VNCRunProbes(void) {
     NSArray *sorted = servers;
     if (sorted.count == 0) { gProbing = NO; return; }
     // ★ 并发上限 8：太多会拖慢/触发限流，太少太慢
-    dispatch_semaphore_t sem = dispatch_semaphore_create(8);
+    dispatch_semaphore_t sem = dispatch_semaphore_create(24);
     dispatch_group_t grp = dispatch_group_create();
     dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
     for (VNCServer *s in sorted) {
@@ -677,13 +757,19 @@ static void VNCRunProbes(void) {
         dispatch_group_enter(grp);
         dispatch_async(q, ^{
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            BOOL ok = VNCProbePort(s.host, s.port, 2);
+            BOOL ok = VNCProbePort(s.host, s.port, 1.5);
             dispatch_semaphore_signal(sem);
             @synchronized (gProbeResults) {
                 gProbeResults[s.host] = @(ok);
             }
-            VNCLog(@"probe %@:%ld(%@) -> %@", s.host, (long)s.port,
-                   VNCPortIsUDP(s.port) ? @"udp" : @"tcp", ok ? @"OK" : @"FAIL");
+            {
+                static int pN = 0;
+                int n = __sync_fetch_and_add(&pN, 1);
+                if (n < 12 || (n % 50) == 0) {
+                    VNCLog(@"probe %@:%ld(%@) -> %@", s.host, (long)s.port,
+                           VNCPortIsUDP(s.port) ? @"udp" : @"tcp", ok ? @"OK" : @"FAIL");
+                }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
             dispatch_group_leave(grp);
         });
@@ -691,7 +777,14 @@ static void VNCRunProbes(void) {
     dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
         gProbing = NO;
         VNCUpdateBar();
-        VNCLog(@"probe all done");
+        {
+            NSInteger okN = 0, tot = 0;
+            @synchronized (gProbeResults) {
+                tot = (NSInteger)gProbeResults.count;
+                for (NSString *h in gProbeResults.allKeys) if (gProbeResults[h].boolValue) okN++;
+            }
+            VNCLog(@"probe all done (ok=%ld/%ld)", (long)okN, (long)tot);
+        }
         if (gProbePending) {
             gProbePending = NO;
             VNCLog(@"probe re-run (data changed)");
@@ -758,7 +851,6 @@ static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
         return NSOrderedSame;
     }];
     for (VNCServer *sv in sorted) {
-        if (targets.count >= 40) break;
         if (!sv.host.length || sv.port <= 0) continue;
         if ([seenHost containsObject:sv.host]) continue;
         [targets addObject:sv];
@@ -767,7 +859,7 @@ static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
     // 一条有 port 的都没有 → 把有 port 的都测（host 可能还是乱码）
     if (targets.count == 0) {
         for (VNCServer *sv in sorted) {
-            if (sv.port > 0) { [targets addObject:sv]; if (targets.count >= 40) break; }
+            if (sv.port > 0) [targets addObject:sv];
         }
     }
     return targets;
@@ -885,18 +977,30 @@ static NSArray<VNCServer *> *VNCSortedProbeList(void) {
 // 面板内容重算（探测结果变化时调用；面板打开着就实时更新）
 static void VNCPanelRefresh(void) {
     if (!gPanelOpen || !gPanelLabel) return;
+    // ★ 682 条全量时每 0.3 秒重建 682 行文字会卡 → 节流 0.8s
+    static CFTimeInterval lastPR = 0;
+    CFTimeInterval nowPR = CACurrentMediaTime();
+    if (nowPR - lastPR < 0.8) return;
+    lastPR = nowPR;
     @try {
         NSMutableString *sb = [NSMutableString string];
         NSUInteger okN = 0;
         NSArray *arr = VNCSortedProbeList();
+        NSUInteger shown = 0;
         for (VNCServer *sv in arr) {
             BOOL ok = NO;
             @synchronized (gProbeResults) { ok = gProbeResults[sv.host].boolValue; }
             if (ok) okN++;
+            if (shown >= 300) continue;      // 最多渲染 300 行，防卡
             NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
             NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
             [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
              ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
+            shown++;
+        }
+        if (arr.count > shown) {
+            [sb appendFormat:@"... 还有 %lu 条未显示\n",
+             (unsigned long)(arr.count - shown)];
         }
         NSString *header = [NSString stringWithFormat:@"可连 %lu / 共 %lu\n\n",
                             (unsigned long)okN, (unsigned long)arr.count];
@@ -1086,6 +1190,7 @@ static void VNCInit(void) {
                 if (w.isKeyWindow) { VNCInstallBar(w); break; }
             }
             VNCUpdateBar();
+            VNCNetBaseline();
             VNCRunProbes();
             VNCReadActiveVPNHost();
             // ★ 解密重试：构造函数里 transformer 可能还没注册（host 是乱码）
