@@ -646,6 +646,34 @@ static NSDictionary *VNCLoadLocTable(void) {
 
 
 // 名称索引：归一化名字 -> 服务器数组（唯一才用）
+// 探测范围：1321 条全测太慢 → 按 delay 排序取前 40（delay 小的先测）
+static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
+    NSMutableArray *targets = [NSMutableArray array];
+    NSMutableSet *seenHost = [NSMutableSet set];
+    NSArray *sorted = [gServers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
+        if (a.delay < 0 && b.delay < 0) return NSOrderedSame;
+        if (a.delay < 0) return NSOrderedDescending;
+        if (b.delay < 0) return NSOrderedAscending;
+        if (a.delay < b.delay) return NSOrderedAscending;
+        if (a.delay > b.delay) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (VNCServer *sv in sorted) {
+        if (targets.count >= 40) break;
+        if (!sv.host.length || sv.port <= 0) continue;
+        if ([seenHost containsObject:sv.host]) continue;
+        [targets addObject:sv];
+        [seenHost addObject:sv.host];
+    }
+    // 一条有 port 的都没有 → 把有 port 的都测（host 可能还是乱码）
+    if (targets.count == 0) {
+        for (VNCServer *sv in sorted) {
+            if (sv.port > 0) { [targets addObject:sv]; if (targets.count >= 40) break; }
+        }
+    }
+    return targets;
+}
+
 // 展示名：US-LosAngeles-14 → "US 洛杉矶 14"
 static NSString *VNCDisplayNameFor(VNCServer *sv) {
     if (!sv.aliasName.length) return sv.clusterName.length ? sv.clusterName : (sv.host ?: @"?");
