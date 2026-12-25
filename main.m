@@ -3,7 +3,6 @@
 #import <sqlite3.h>
 #import <NetworkExtension/NetworkExtension.h>
 #import <QuartzCore/QuartzCore.h>
-#import <Vision/Vision.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <string.h>
@@ -124,6 +123,7 @@ static NSString *VNCInitLogPath(void) {
 @property (nonatomic, copy) NSString *aliasName;
 @property (nonatomic, assign) NSInteger number;
 @property (nonatomic, assign) NSInteger serverNumber;
+@property (nonatomic, copy) NSString *displayName;
 @end
 @implementation VNCServer
 @end
@@ -236,7 +236,7 @@ static NSString *VNCFindDBPath(void) {
 
 static BOOL VNCHostLooksValid(NSString *host);
 
-static void VNCBuildNameIndex(void);
+static void VNCBuildDisplayNames(void);
 static void VNCRunProbes(void);
 
 static NSArray<VNCServer *> *VNCReadServers(void) {
@@ -379,6 +379,10 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                 }
                 if (!gQuietRead) VNCLog(@"svc cols: ports=%@ fk=%@", cPorts, cFK);
                 if (cPorts && cFK) {
+                    // ★ 模型里 ports 用 IntArrayTransformer（和 host 的 Crypto 同一机制）
+                    id trans = [NSValueTransformer valueTransformerForName:@"IntArrayTransformer"];
+                    if (!gQuietRead) VNCLog(@"IntArrayTransformer: %@",
+                                            trans ? NSStringFromClass([trans class]) : @"(nil)");
                     NSString *qs = [NSString stringWithFormat:@"SELECT %@,%@ FROM %@", cFK, cPorts, svcTable];
                     sqlite3_stmt *st3 = NULL;
                     if (sqlite3_prepare_v2(db, qs.UTF8String, -1, &st3, NULL) == SQLITE_OK) {
@@ -395,7 +399,13 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                                        [raw subdataWithRange:NSMakeRange(0, MIN((NSUInteger)24, (NSUInteger)bytes))]);
                             }
                             NSArray *arr = nil;
-                            @try {
+                            if (trans && [trans respondsToSelector:@selector(reverseTransformedValue:)]) {
+                                @try {
+                                    id out = [trans reverseTransformedValue:raw];
+                                    if ([out isKindOfClass:[NSArray class]]) arr = (NSArray *)out;
+                                } @catch (NSException *e) {}
+                            }
+                            if (!arr) @try {
                                 id un = [NSKeyedUnarchiver unarchiveObjectWithData:raw];
                                 if ([un isKindOfClass:[NSArray class]]) arr = (NSArray *)un;
                             } @catch (NSException *e) {}
@@ -554,8 +564,6 @@ static void VNCOnActiveVPNHost(NSString *host) {
     } @catch (NSException *e) {}
 }
 
-static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv);
-
 static NSArray<VNCServer *> *VNCSelectProbeTargets(void);
 
 static void VNCRunProbes(void) {
@@ -591,170 +599,6 @@ static void VNCRunProbes(void) {
         VNCUpdateBar();
         VNCLog(@"probe all done");
     });
-}
-
-// ============================================================================
-// 3.5) 在服务器列表 UI 上叠加 ✅/❌ 标记
-//      App 的列表是 SwiftUI，行文本用 UILabel 承载（aliasName 如 "US - 洛杉矶"）
-//      → 遍历 window 的视图树，找到文字匹配 aliasName 的 label，
-//        在它右侧叠加一个标记
-// ============================================================================
-static UIView *gBar = nil;
-static UILabel *gBarLabel = nil;
-
-// ★ 扫描两类来源：
-//   A) 视图树：UILabel.text / view.accessibilityLabel（UIKit 普通控件）
-//   B) 辅助功能树：NSArray *els = window.accessibilityElements;
-//      SwiftUI 的文字在 UIAccessibilityElement（不是 UIView），只出现在这里
-//      每个元素有 accessibilityLabel / accessibilityFrame（屏幕坐标）
-typedef struct {
-    __unsafe_unretained id obj;      // UIView 或 UIAccessibilityElement
-    CGRect frame;                    // 屏幕坐标（window 坐标）
-    __unsafe_unretained NSString *text;
-    BOOL isView;
-} VNCTextItem;
-
-static NSMutableArray<NSValue *> *gTextItems = nil;  // 存 VNCTextItem 的指针
-static NSMutableArray *gTextKeep = nil;              // 持有 id，避免释放
-static NSArray<NSDictionary *> *gOCRItems = nil;      // OCR 结果 @{text,x,y,w,h}
-
-static void VNCAddItem(id obj, CGRect frame, NSString *text, BOOL isView) {
-    if (text.length == 0 || text.length > 80) return;
-    VNCTextItem *it = (VNCTextItem *)malloc(sizeof(VNCTextItem));
-    it->obj = obj;
-    it->frame = frame;
-    it->text = [text copy];
-    it->isView = isView;
-    NSValue *v = [NSValue valueWithPointer:it];
-    [gTextItems addObject:v];
-    if (gTextKeep && obj) [gTextKeep addObject:obj];
-    if (gTextKeep && it->text) [gTextKeep addObject:it->text];
-}
-
-static void VNCScanAccessibility(id node, int depth);
-
-// SwiftUI 的文字通过 UIAccessibilityContainer 协议方法暴露：
-//   accessibilityElementCount / accessibilityElementAtIndex:
-// 必须用协议方法拿，accessibilityElements 属性可能返回 nil
-// ★ UIAccessibilityContainer 是私有协议（SDK 里没有这个类型）→ 用 id + 动态分派
-static void VNCScanContainer(id c, int depth) {
-    if (!c || depth > 30) return;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wobjc-method-access"
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-    @try {
-        NSInteger n = 0;
-        SEL selCount = NSSelectorFromString(@"accessibilityElementCount");
-        if ([c respondsToSelector:selCount]) {
-            n = ((NSInteger (*)(id, SEL))objc_msgSend)(c, selCount);
-        }
-        SEL selAt = NSSelectorFromString(@"accessibilityElementAtIndex:");
-        for (NSInteger i = 0; i < n; i++) {
-            id el = nil;
-            if ([c respondsToSelector:selAt]) {
-                @try {
-                    el = ((__unsafe_unretained id (*)(id, SEL, NSInteger))objc_msgSend)(c, selAt, i);
-                } @catch (NSException *e) {}
-            }
-            if (!el) continue;
-            VNCScanAccessibility(el, depth + 1);
-        }
-    } @catch (NSException *e) {}
-#pragma clang diagnostic pop
-}
-
-static void VNCScanViewTree(UIView *root, int depth) {
-    if (!root || depth > 40) return;
-    // 每个 view 也可能有 accessibilityElements（SwiftUI 宿主视图就是这样暴露文字的）
-    id axEls = nil;
-    @try { axEls = [root accessibilityElements]; } @catch (NSException *e) {}
-    if (axEls) VNCScanAccessibility(axEls, depth);
-    // 协议方法（SwiftUI 主要走这条路）
-    @try {
-        if ([root respondsToSelector:@selector(accessibilityElementCount)]) {
-            VNCScanContainer(root, depth);
-        }
-    } @catch (NSException *e) {}
-    if ([root isKindOfClass:[UILabel class]]) {
-        UILabel *lb = (UILabel *)root;
-        if (lb.text.length) {
-            CGRect r = [lb convertRect:lb.bounds toView:nil];
-            VNCAddItem(lb, r, lb.text, YES);
-        }
-    }
-    if (root.accessibilityLabel.length) {
-        CGRect r = root.accessibilityFrame;
-        if (CGRectIsEmpty(r)) r = [root convertRect:root.bounds toView:nil];
-        VNCAddItem(root, r, root.accessibilityLabel, YES);
-    }
-    for (UIView *sub in root.subviews) VNCScanViewTree(sub, depth + 1);
-}
-
-static void VNCScanAccessibility(id node, int depth) {
-    if (!node || depth > 30) return;
-    @try {
-        if ([node isKindOfClass:[NSArray class]]) {
-            for (id c in (NSArray *)node) VNCScanAccessibility(c, depth + 1);
-            return;
-        }
-        // 跳过我自己加的 banner / 标记
-        if ([node isKindOfClass:[UIView class]]) {
-            UIView *v = (UIView *)node;
-            if ([v isDescendantOfView:gBar]) return;
-            VNCScanViewTree(v, 0);        // 是 UIView 就顺带扫它的子树
-            return;
-        }
-        NSString *lbl = nil;
-        @try { lbl = [node accessibilityLabel]; } @catch (NSException *e) {}
-        if (lbl.length > 0) {
-            CGRect r = CGRectZero;
-            @try { r = [node accessibilityFrame]; } @catch (NSException *e) {}
-            VNCAddItem(node, r, lbl, NO);
-        }
-        id kids = nil;
-        @try { kids = [node accessibilityElements]; } @catch (NSException *e) {}
-        if (kids) VNCScanAccessibility(kids, depth + 1);
-    } @catch (NSException *e) {}
-}
-
-// 标记管理：key（文字+位置）→ window 上的小标签
-// ★ 用字典按 key 复用，位置每轮刷新（列表滚动时跟着走，滚走的自动删）
-static NSMutableDictionary<NSString *, UILabel *> *gMarks = nil;
-
-static void VNCReconcileMarks(NSArray<NSDictionary *> *wanted) {
-    // wanted: @[ @{key, x, y, text} ]（window 坐标）
-    if (!gMarks) gMarks = [NSMutableDictionary dictionary];
-    UIWindow *win = nil;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (!w.hidden && w.isKeyWindow) { win = w; break; }
-    }
-    if (!win) return;
-    NSMutableSet *alive = [NSMutableSet set];
-    for (NSDictionary *d in wanted) {
-        NSString *key = d[@"key"];
-        if (!key) continue;
-        [alive addObject:key];
-        UILabel *mark = gMarks[key];
-        if (!mark) {
-            mark = [[UILabel alloc] initWithFrame:CGRectZero];
-            mark.font = [UIFont systemFontOfSize:15];
-            mark.textAlignment = NSTextAlignmentCenter;
-            mark.backgroundColor = [UIColor clearColor];
-            mark.userInteractionEnabled = NO;
-            [win addSubview:mark];
-            gMarks[key] = mark;
-        }
-        mark.text = d[@"text"];
-        mark.frame = CGRectMake([d[@"x"] doubleValue], [d[@"y"] doubleValue], 20, 20);
-        mark.hidden = NO;
-    }
-    for (NSString *k in [gMarks allKeys]) {
-        if (![alive containsObject:k]) {
-            UILabel *m = gMarks[k];
-            [m removeFromSuperview];
-            [gMarks removeObjectForKey:k];
-        }
-    }
 }
 
 // ============================================================================
@@ -796,86 +640,32 @@ static NSDictionary *VNCLoadLocTable(void) {
 
 // 把 aliasName（"US-Phoenix-3"）转成 UI 可能显示的中文串
 // 返回可能的多个候选（"凤凰城"、"美国 - 凤凰城"、"US - 凤凰城"…）
-static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv) {
-    NSMutableArray *cands = [NSMutableArray array];
-    if (!sv.aliasName.length) return cands;
+
+
+// 文字归一化：去空格/连字符/全角标点 + 小写（UI 与 aliasName 写法差异）
+
+
+// 名称索引：归一化名字 -> 服务器数组（唯一才用）
+// 展示名：US-LosAngeles-14 → "US 洛杉矶 14"
+static NSString *VNCDisplayNameFor(VNCServer *sv) {
+    if (!sv.aliasName.length) return sv.clusterName.length ? sv.clusterName : (sv.host ?: @"?");
     NSDictionary *t = VNCLoadLocTable();
-    if (!t) return cands;
-    // aliasName 形如 "US-Phoenix-3" → 拆成 country / city / num
     NSArray *parts = [sv.aliasName componentsSeparatedByString:@"-"];
     if (parts.count >= 2) {
         NSString *country = parts[0];
         NSString *city = parts[1];
-        // 剩余部分是编号（"122" 之类）
         NSString *num = (parts.count >= 3) ? parts[2] : @"";
-        NSString *cnCountry = t[[NSString stringWithFormat:@"%@::::", country]] ?: country;
         NSString *cnCity = t[[NSString stringWithFormat:@"%@::%@::", country, city]] ?: city;
-        // 各种 UI 可能拼接形式
-        [cands addObject:cnCity];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, cnCity]];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, cnCity]];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, num]];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, num]];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, num]];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@ - %@", cnCountry, cnCity, num]];
-        [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, num]];
-        // ★ UI 显示的编号来自 number / serverNumber 列（不一定等于 aliasName 第三段）
-        NSMutableSet *nums = [NSMutableSet set];
-        if (num.length) [nums addObject:num];
-        if (sv.number > 0) [nums addObject:[NSString stringWithFormat:@"%ld", (long)sv.number]];
-        if (sv.serverNumber > 0) [nums addObject:[NSString stringWithFormat:@"%ld", (long)sv.serverNumber]];
-        for (NSString *n in nums) {
-            [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, n]];
-            [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, n]];
-            [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, n]];
-            [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, n]];
-        }
+        if (num.length) return [NSString stringWithFormat:@"%@ %@ %@", country, cnCity, num];
+        return [NSString stringWithFormat:@"%@ %@", country, cnCity];
     }
-    return cands;
+    return sv.aliasName;
 }
 
-// 文字归一化：去空格/连字符/全角标点 + 小写（UI 与 aliasName 写法差异）
-static NSString *VNCNormText(NSString *t) {
-    if (!t.length) return @"";
-    NSMutableString *m = [t mutableCopy];
-    NSArray *strip = @[ @" ", @"\u3000", @"-", @"－", @"—", @"–", @"_",
-                        @":", @"：", @",", @"，", @".", @"·",
-                        @"•", @"●", @"·", @"《", @"》", @"(", @")", @"（", @"）",
-                        @"“", @"”", @"\"", @"'", @"\n" ];
-    for (NSString *ch in strip) {
-        NSRange r = [m rangeOfString:ch];
-        while (r.location != NSNotFound) {
-            [m replaceCharactersInRange:r withString:@""];
-            r = [m rangeOfString:ch];
-        }
-    }
-    return [m lowercaseString];
-}
-
-// 名称索引：归一化名字 -> 服务器数组（唯一才用）
-static NSDictionary<NSString *, NSArray<VNCServer *> *> *gNameIndex = nil;
-
-static void VNCBuildNameIndex(void) {
-    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+static void VNCBuildDisplayNames(void) {
     for (VNCServer *sv in gServers) {
-        NSMutableSet *keys = [NSMutableSet set];
-        void (^addK)(NSString *) = ^(NSString *k) {
-            if (!k.length) return;
-            NSString *nk = VNCNormText(k);
-            if (nk.length < 2) return;
-            [keys addObject:nk];
-        };
-        addK(sv.aliasName);
-        addK(sv.clusterName);
-        for (NSString *c in VNCNameCandidates(sv)) addK(c);
-        for (NSString *k in keys) {
-            NSMutableArray *a = d[k];
-            if (!a) { a = [NSMutableArray array]; d[k] = a; }
-            [a addObject:sv];
-        }
+        if (!sv.displayName.length) sv.displayName = VNCDisplayNameFor(sv);
     }
-    gNameIndex = d;
-    VNCLog(@"name index: %lu keys", (unsigned long)d.count);
 }
 
 // 重读 DB 并重载（静默）；返回 YES 表示 gServers 变了
@@ -895,8 +685,16 @@ static BOOL VNCReloadServers(BOOL quiet) {
     }
     if (!changed) return NO;
     gServers = [fresh mutableCopy] ?: [NSMutableArray array];
-    gNameIndex = nil;
-    VNCBuildNameIndex();
+    VNCBuildDisplayNames();
+    {
+        NSInteger vh = 0, vp = 0;
+        for (VNCServer *sv in gServers) {
+            if (VNCHostLooksValid(sv.host)) vh++;
+            if (sv.port > 0) vp++;
+        }
+        VNCLog(@"reload: %lu servers, validHost=%ld withPort=%ld",
+               (unsigned long)gServers.count, (long)vh, (long)vp);
+    }
     VNCRunProbes();
     return YES;
 }
@@ -914,308 +712,104 @@ static BOOL VNCHostLooksValid(NSString *host) {
     return YES;
 }
 
-// 刷新所有标记：双树扫描 + OCR → 归一化名字匹配 → 在文字右侧摆 ✅
-static void VNCRefreshMarks(void) {
-    @try {
-        if (!gServers || gServers.count == 0) return;
-        if (!gTextItems) gTextItems = [NSMutableArray array];
-        if (!gTextKeep) gTextKeep = [NSMutableArray array];
-        for (NSValue *v in gTextItems) { VNCTextItem *it = (VNCTextItem *)v.pointerValue; free(it); }
-        [gTextItems removeAllObjects];
-        [gTextKeep removeAllObjects];
-
-        // ★ 扫所有可见 window（列表可能在非 key window / 多窗口）
-        NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (w && !w.hidden && w.alpha > 0) [wins addObject:w];
-        }
-        if (wins.count == 0) return;
-        for (UIWindow *w in wins) {
-            VNCScanViewTree(w, 0);
-            id ax = nil;
-            @try { ax = [w accessibilityElements]; } @catch (NSException *e) {}
-            if (ax) VNCScanAccessibility(ax, 0);
-        }
-
-        NSString *bannerText = gBarLabel ? gBarLabel.text : nil;
-
-        // OCR 结果并入
-        NSMutableArray *ocrList = [NSMutableArray array];
-        @synchronized (gOCRItems) { if (gOCRItems) [ocrList addObjectsFromArray:gOCRItems]; }
-        for (NSDictionary *od in ocrList) {
-            NSString *t = od[@"text"];
-            if (!t.length) continue;
-            CGRect fr = CGRectMake([od[@"x"] doubleValue], [od[@"y"] doubleValue],
-                                   [od[@"w"] doubleValue], [od[@"h"] doubleValue]);
-            VNCTextItem *it = (VNCTextItem *)malloc(sizeof(VNCTextItem));
-            it->obj = nil; it->frame = fr; it->text = [t copy]; it->isView = YES;
-            [gTextItems addObject:[NSValue valueWithPointer:it]];
-            [gTextKeep addObject:t];
-        }
-
-        // 诊断：内容变化时打
-        static NSString *lastDiag = nil;
-        {
-            NSMutableArray *ts = [NSMutableArray array];
-            for (NSValue *v in gTextItems) {
-                VNCTextItem *it = (VNCTextItem *)v.pointerValue;
-                if (it->text.length && it->text.length < 40) [ts addObject:it->text];
-            }
-            NSString *diag = [ts componentsJoinedByString:@" | "];
-            if (diag.length && ![diag isEqualToString:lastDiag]) {
-                lastDiag = diag;
-                VNCLog(@"textitems(%lu): %@", (unsigned long)ts.count, diag);
-            }
-        }
-
-        if (!gNameIndex) VNCBuildNameIndex();
-
-        NSMutableArray *wanted = [NSMutableArray array];
-        for (NSValue *v in gTextItems) {
-            VNCTextItem *it = (VNCTextItem *)v.pointerValue;
-            NSString *text = it->text;
-            if (text.length < 2) continue;
-            if (bannerText && [text isEqualToString:bannerText]) continue;
-            if ([text containsString:@"VPNNodeCheck"]) continue;
-            if ([text containsString:@"延迟"] || [text containsString:@"毫秒"]) continue;
-
-            NSString *nk = VNCNormText(text);
-            if (nk.length < 2) continue;
-            NSArray<VNCServer *> *hits = gNameIndex[nk];
-            // 也试「前缀去空格」的几种切法（OCR 可能把「- 18」识别成「-18」或断行）
-            if (!hits) {
-                for (NSUInteger cut = 1; cut < nk.length; cut++) {
-                    NSArray *h2 = gNameIndex[[nk substringToIndex:cut]];
-                    if (h2.count == 1) { hits = h2; break; }
-                }
-            }
-            if (hits.count == 0) continue;
-            {
-                static int hitLogN = 0;
-                if (hitLogN < 12) {
-                    hitLogN++;
-                    VNCLog(@"match \"%@\" -> %lu hits (first alias=%@ host=%@ port=%ld)",
-                           text, (unsigned long)hits.count,
-                           hits.firstObject.aliasName, hits.firstObject.host,
-                           (long)hits.firstObject.port);
-                }
-            }
-
-            VNCServer *sv = hits.firstObject;
-            BOOL ok = NO;
-            @synchronized (gProbeResults) {
-                NSNumber *pv = gProbeResults[sv.host];
-                if (pv != nil) ok = [pv boolValue];
-            }
-            if (!ok) continue;                 // 只有 TCP 探测通 / 系统 VPN 正在用 才标
-            CGRect wr = it->frame;
-            if (CGRectIsEmpty(wr)) continue;
-            NSDictionary *d = @{
-                @"key": [NSString stringWithFormat:@"%@|%.0f|%.0f", text, wr.origin.x, wr.origin.y],
-                @"x": @(CGRectGetMaxX(wr) + 4),
-                @"y": @(CGRectGetMidY(wr) - 10),
-                @"text": @"✅",
-            };
-            [wanted addObject:d];
-        }
-        VNCReconcileMarks(wanted);
-    } @catch (NSException *e) {}
-}
-
 // ============================================================================
-// 3.7) OCR：SwiftUI List 行文字不进 accessibility 树（1.1.0 实测）
-//      → 对窗口截图，用 Vision 识别，拿到「文字 + 屏幕坐标」
-//      每 2 秒做一次（只在列表页做，切到别的页会自然没有匹配）
+// 4) 顶部浮层 UI + 结果面板
+//     ★ v1.4：放弃「在 App 列表每行贴 ✅」（SwiftUI 不暴露行文字，OCR 也靠运气）
+//       改为：顶部 banner 显示汇总，点击展开自己的结果面板（按可连/延迟排序）
 // ============================================================================
-static BOOL gOCRRunning = NO;
+static UIView *gBar = nil;
+static UILabel *gBarLabel = nil;
+static UIView *gPanelBg = nil;     // 展开的黑色面板
+static BOOL gPanelOpen = NO;
 
-// 截屏：多次方案 + 每次结果记录
-//   1) drawViewHierarchyInRect:afterScreenUpdates:NO（不触发渲染回合，可连续调）
-//      若返回 NO 或全黑 → 2) presentationLayer renderInContext（拿当前显示帧）
-//   一次成功后就记住用哪种，下次优先用
-static int gShotMode = 0;   // 0 未定 / 1 drawViewHierarchy(NO) / 2 presentationLayer
+// 点击处理 target（target-action，兼容所有 iOS）
+@interface VNCButtonTarget : NSObject
+@property (nonatomic, copy) void (^onTap)(void);
+- (void)tapped;
+@end
+@implementation VNCButtonTarget
+- (void)tapped { if (self.onTap) self.onTap(); }
+@end
+static VNCButtonTarget *gCloseTarget = nil;
+static VNCButtonTarget *gOpenTarget = nil;
 
-static UIImage *VNCBlankCheck(UIImage *shot, CGFloat w, CGFloat h) {
-    // 8x8 缩略图判断是否全黑（全黑就没意义）
-    @try {
-        CGSize sz = CGSizeMake(8, 8);
-        UIGraphicsImageRendererFormat *f2 = [UIGraphicsImageRendererFormat defaultFormat];
-        f2.scale = 1.0; f2.opaque = YES;
-        UIGraphicsImageRenderer *r2 = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:f2];
-        UIImage *small = [r2 imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            [shot drawInRect:CGRectMake(0, 0, 8, 8)];
-        }];
-        unsigned char px[8 * 8 * 4] = {0};
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef c = CGBitmapContextCreate(px, 8, 8, 8, 32, cs, kCGImageAlphaPremultipliedLast);
-        CGContextDrawImage(c, CGRectMake(0, 0, 8, 8), small.CGImage);
-        CGContextRelease(c);
-        CGColorSpaceRelease(cs);
-        int maxv = 0, sum = 0;
-        for (int i = 0; i < 8 * 8 * 4; i++) { if (px[i] > maxv) maxv = px[i]; sum += px[i]; }
-        VNCLog(@"shot size=%.0fx%.0f maxv=%d avg=%.0f", w, h, maxv, sum / 256.0);
-        return maxv > 8 ? shot : nil;
-    } @catch (NSException *e) { return nil; }
-}
-
-static UIImage *VNCSnapshotWindow(UIWindow *win) {
-    if (!win) return nil;
-    CGRect b = win.bounds;
-    if (b.size.width < 2 || b.size.height < 2) return nil;
-    CGFloat w = b.size.width, h = b.size.height;
-
-    // ---- 法1：drawViewHierarchy(afterScreenUpdates:NO) ----
-    if (gShotMode == 0 || gShotMode == 1) {
-        @try {
-            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-            fmt.scale = [UIScreen mainScreen].scale;
-            fmt.opaque = YES;
-            UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:b format:fmt];
-            __block BOOL ok = NO;
-            UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-                ok = [win drawViewHierarchyInRect:b afterScreenUpdates:NO];
-            }];
-            if (shot && ok) {
-                UIImage *v = VNCBlankCheck(shot, w, h);
-                if (v) { gShotMode = 1; return v; }
-                VNCLog(@"shot method1 blank -> fallback");
-            } else {
-                VNCLog(@"shot method1 ok=%d -> fallback", (int)ok);
-            }
-        } @catch (NSException *e) { VNCLog(@"shot method1 ex: %@", e); }
-    }
-
-    // ---- 法2：presentationLayer renderInContext ----
-    if (gShotMode == 0 || gShotMode == 2) {
-        @try {
-            UIGraphicsBeginImageContextWithOptions(b.size, YES, 0);
-            CGContextRef ctx = UIGraphicsGetCurrentContext();
-            CALayer *pl = win.layer.presentationLayer ?: win.layer;
-            if (ctx) [pl renderInContext:ctx];
-            UIImage *shot2 = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
-            if (shot2) {
-                UIImage *v = VNCBlankCheck(shot2, w, h);
-                if (v) { gShotMode = 2; return v; }
-                VNCLog(@"shot method2 blank");
-            }
-        } @catch (NSException *e) { VNCLog(@"shot method2 ex: %@", e); }
-    }
-    return nil;
-}
-
-static NSInteger gOCRZeroStreak = 0;
-
-static void VNCRunOCR(void) {
-    if (gOCRRunning) return;
-    // 连续 0 条 → 退避（可能是没权限/没内容，别一直截图）
-    if (gOCRZeroStreak >= 3) {
-        static CFTimeInterval lastTry = 0;
-        CFTimeInterval now = CACurrentMediaTime();
-        if (now - lastTry < 8.0) return;
-        lastTry = now;
-    }
-    gOCRRunning = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // 选最大的可见 window（可能多个）
-        UIWindow *win = nil; CGFloat best = 0;
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (!w || w.hidden || w.alpha <= 0) continue;
-            CGFloat a = w.bounds.size.width * w.bounds.size.height;
-            if (a > best) { best = a; win = w; }
+// 把 gProbeTargets（或 gServers）排成「可连在前，其次 delay 小」的列表
+static NSArray<VNCServer *> *VNCSortedProbeList(void) {
+    NSArray *src = gProbeTargets.count ? gProbeTargets : gServers;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:src.count];
+    for (VNCServer *sv in src) if (sv.displayName.length) [arr addObject:sv];
+    if (arr.count == 0) return src;
+    [arr sortUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
+        BOOL oa = NO, ob = NO;
+        @synchronized (gProbeResults) {
+            oa = gProbeResults[a.host].boolValue;
+            ob = gProbeResults[b.host].boolValue;
         }
-        if (!win) { gOCRRunning = NO; return; }
-        UIImage *shot = VNCSnapshotWindow(win);
-        if (!shot) { gOCRRunning = NO; return; }
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            @try {
-                VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
-                req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-                req.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
-                req.usesLanguageCorrection = NO;
-                VNImageRequestHandler *h = [[VNImageRequestHandler alloc] initWithCGImage:shot.CGImage options:@{}];
-                NSError *err = nil;
-                if ([h performRequests:@[req] error:&err]) {
-                    NSMutableArray *arr = [NSMutableArray array];
-                    CGFloat W = shot.size.width, H = shot.size.height;
-                    for (VNRecognizedTextObservation *ob in req.results) {
-                        VNRecognizedText *top = [ob topCandidates:1].firstObject;
-                        if (!top || top.string.length == 0) continue;
-                        CGRect box = ob.boundingBox;
-                        CGFloat x = box.origin.x * W;
-                        CGFloat y = (1.0 - box.origin.y - box.size.height) * H;
-                        CGFloat w = box.size.width * W;
-                        CGFloat hh = box.size.height * H;
-                        [arr addObject:@{@"text": top.string,
-                                         @"x": @(x), @"y": @(y), @"w": @(w), @"h": @(hh)}];
-                    }
-                    @synchronized (gOCRItems) { gOCRItems = arr; }
-                    if (arr.count > 0) gOCRZeroStreak = 0; else gOCRZeroStreak++;
-                    VNCLog(@"ocr items(%lu): %@", (unsigned long)arr.count,
-                           [[arr valueForKey:@"text"] componentsJoinedByString:@" | "]);
-                } else {
-                    VNCLog(@"ocr failed: %@", err);
-                }
-            } @catch (NSException *e) {
-                VNCLog(@"ocr exception: %@", e);
-            }
-            gOCRRunning = NO;
-        });
-    });
-}
-
-// ============================================================================
-// 4) 顶部浮层 UI
-// ============================================================================
-// ★ 探测范围：1321 条全测太慢（也打爆日志）。
-//   1) 屏幕可见的（有名字匹配）→ 必测
-//   2) 其余按 delay 排序取前 N（N=40）→ 防止用户滚动时没结果
-static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
-    NSMutableArray *targets = [NSMutableArray array];
-    NSMutableSet *seenHost = [NSMutableSet set];
-    // 1) 屏幕可见
-    @try {
-        if (gServers.count) {
-            NSMutableArray *visTexts = [NSMutableArray array];
-            for (NSValue *v in gTextItems) {
-                VNCTextItem *it = (VNCTextItem *)v.pointerValue;
-                if (it->text.length) [visTexts addObject:it->text];
-            }
-            @synchronized (gOCRItems) {
-                for (NSDictionary *od in gOCRItems) if (od[@"text"]) [visTexts addObject:od[@"text"]];
-            }
-            for (VNCServer *sv in gServers) {
-                BOOL hit = NO;
-                for (NSString *t in visTexts) {
-                    if (sv.aliasName.length && [t isEqualToString:sv.aliasName]) { hit = YES; break; }
-                    if (sv.clusterName.length && [t isEqualToString:sv.clusterName]) { hit = YES; break; }
-                    for (NSString *c in VNCNameCandidates(sv)) {
-                        if (c.length >= 2 && [t isEqualToString:c]) { hit = YES; break; }
-                        if (c.length >= 3 && [t containsString:c]) { hit = YES; break; }
-                    }
-                    if (hit) break;
-                }
-                if (hit && ![seenHost containsObject:sv.host]) { [targets addObject:sv]; [seenHost addObject:sv.host]; }
-            }
-        }
-    } @catch (NSException *e) {}
-
-    // 2) 按 delay 排序取前 40
-    NSArray *sorted = [gServers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
-        if (a.delay < 0 && b.delay < 0) return NSOrderedSame;
-        if (a.delay < 0) return NSOrderedDescending;
-        if (b.delay < 0) return NSOrderedAscending;
-        if (a.delay < b.delay) return NSOrderedAscending;
-        if (a.delay > b.delay) return NSOrderedDescending;
-        return NSOrderedSame;
+        if (oa != ob) return oa ? NSOrderedAscending : NSOrderedDescending;
+        double da = a.delay > 0 ? a.delay : 99999;
+        double db = b.delay > 0 ? b.delay : 99999;
+        return da < db ? NSOrderedAscending : (da > db ? NSOrderedDescending : NSOrderedSame);
     }];
-    for (VNCServer *sv in sorted) {
-        if (targets.count >= 40) break;
-        if ([seenHost containsObject:sv.host]) continue;
-        [targets addObject:sv];
-        [seenHost addObject:sv.host];
+    return arr;
+}
+
+static void VNCPanelClose(void) {
+    @try { [gPanelBg removeFromSuperview]; } @catch (NSException *e) {}
+    gPanelBg = nil;
+    gPanelOpen = NO;
+    VNCLog(@"panel closed");
+}
+
+static void VNCPanelOpen(UIWindow *win) {
+    if (!win || gPanelBg) return;
+    @try {
+        CGFloat W = win.bounds.size.width, H = win.bounds.size.height;
+        CGFloat y0 = 34, ph = H - y0 - 20;
+        gPanelBg = [[UIView alloc] initWithFrame:CGRectMake(0, y0, W, ph)];
+        gPanelBg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.93];
+        gPanelBg.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
+
+        // 顶部关闭条
+        UIButton *close = [UIButton buttonWithType:UIButtonTypeCustom];
+        close.frame = CGRectMake(0, 0, W, 30);
+        close.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+        [close setTitle:@"✕ 关闭（点这里）" forState:UIControlStateNormal];
+        [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        close.titleLabel.font = [UIFont systemFontOfSize:12];
+        if (!gCloseTarget) gCloseTarget = [VNCButtonTarget new];
+        gCloseTarget.onTap = ^{ VNCPanelClose(); };
+        [close addTarget:gCloseTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+        [gPanelBg addSubview:close];
+
+        // 列表文字
+        NSMutableString *sb = [NSMutableString string];
+        NSUInteger okN = 0;
+        NSArray *arr = VNCSortedProbeList();
+        for (VNCServer *sv in arr) {
+            BOOL ok = NO;
+            @synchronized (gProbeResults) { ok = gProbeResults[sv.host].boolValue; }
+            if (ok) okN++;
+            NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
+            NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
+            [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
+             ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
+        }
+        NSString *header = [NSString stringWithFormat:@"可连 %lu / 共 %lu\n\n",
+                            (unsigned long)okN, (unsigned long)arr.count];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 38, W - 20, ph - 50)];
+        lb.numberOfLines = 0;
+        lb.font = [UIFont systemFontOfSize:11];
+        lb.textColor = [UIColor whiteColor];
+        lb.backgroundColor = [UIColor clearColor];
+        lb.text = [header stringByAppendingString:sb];
+        lb.userInteractionEnabled = NO;
+        [gPanelBg addSubview:lb];
+        [win addSubview:gPanelBg];
+        gPanelOpen = YES;
+        VNCLog(@"panel opened rows=%lu ok=%lu", (unsigned long)arr.count, (unsigned long)okN);
+    } @catch (NSException *e) {
+        VNCLog(@"panel ex: %@", e);
     }
-    return targets;
 }
 
 static void VNCInstallBar(UIWindow *window) {
@@ -1224,24 +818,40 @@ static void VNCInstallBar(UIWindow *window) {
         UIView *host = window.rootViewController.view ?: window;
         if (!host) return;
         CGFloat h = 34;
-        gBar = [[UIView alloc] initWithFrame:
-                CGRectMake(0, 0, host.bounds.size.width, h)];
+        gBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, host.bounds.size.width, h)];
         gBar.backgroundColor = [UIColor colorWithRed:0 green:0.3 blue:0 alpha:0.85];
         gBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
         gBarLabel = [[UILabel alloc] initWithFrame:
                      CGRectMake(10, 0, host.bounds.size.width - 20, h)];
         gBarLabel.textColor = [UIColor whiteColor];
         gBarLabel.font = [UIFont systemFontOfSize:12];
         gBarLabel.adjustsFontSizeToFitWidth = YES;
         gBarLabel.text = @"VPNNodeCheck 就绪，正在探测…";
+        gBarLabel.userInteractionEnabled = NO;
         [gBar addSubview:gBarLabel];
+
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.frame = gBar.bounds;
+        btn.backgroundColor = [UIColor clearColor];
+        __weak UIWindow *weakWin = window;
+        if (!gOpenTarget) gOpenTarget = [VNCButtonTarget new];
+        gOpenTarget.onTap = ^{
+            UIWindow *w = weakWin;
+            for (UIWindow *ww in [UIApplication sharedApplication].windows) {
+                if (ww.isKeyWindow) { w = ww; break; }
+            }
+            if (gPanelOpen) VNCPanelClose();
+            else VNCPanelOpen(w);
+        };
+        [btn addTarget:gOpenTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+        [gBar addSubview:btn];
         [host addSubview:gBar];
-        VNCLog(@"bar installed");
+        VNCLog(@"bar installed (tap = panel)");
     } @catch (NSException *e) {}
 }
 
 static void VNCUpdateBar(void) {
-    // ★ 节流：探测循环里每个结果都调一次，节点多时会狂刷主线程
     static CFTimeInterval last = 0;
     CFTimeInterval now = CACurrentMediaTime();
     if (now - last < 0.3) return;
@@ -1251,30 +861,18 @@ static void VNCUpdateBar(void) {
         NSInteger total = gProbeTargets.count;
         if (total == 0) total = gServers.count;
         NSInteger done = 0, okCount = 0;
-        NSMutableArray *okHosts = [NSMutableArray array];
         @synchronized (gProbeResults) {
             for (NSString *h in gProbeResults.allKeys) {
                 done++;
-                if ([gProbeResults[h] boolValue]) { okCount++; [okHosts addObject:h]; }
+                if (gProbeResults[h].boolValue) okCount++;
             }
         }
-        NSString *txt;
-        if (done < total) {
-            txt = [NSString stringWithFormat:@"探测中 %ld/%ld  可连 %ld",
-                   (long)done, (long)total, (long)okCount];
-        } else {
-            txt = [NSString stringWithFormat:@"探测完成：可连 %ld/%ld",
-                   (long)okCount, (long)total];
-            if (okHosts.count > 0) {
-                NSArray *sorted = [okHosts sortedArrayUsingSelector:@selector(compare:)];
-                NSArray *show = sorted.count > 3
-                    ? [sorted subarrayWithRange:NSMakeRange(0, 3)] : sorted;
-                txt = [txt stringByAppendingFormat:@"  %@",
-                       [show componentsJoinedByString:@" "]];
-            }
-        }
+        NSString *txt = (done < total)
+            ? [NSString stringWithFormat:@"探测中 %ld/%ld 可连 %ld  ▾点我展开",
+               (long)done, (long)total, (long)okCount]
+            : [NSString stringWithFormat:@"探测完成 可连 %ld/%ld  ▾点我展开",
+               (long)okCount, (long)total];
         gBarLabel.text = txt;
-        VNCRefreshMarks();
     });
 }
 
@@ -1291,7 +889,7 @@ static void VNCInit(void) {
 
         gServers = [VNCReadServers() mutableCopy] ?: [NSMutableArray array];
         VNCLog(@"servers=%lu", (unsigned long)gServers.count);
-        VNCBuildNameIndex();
+        VNCBuildDisplayNames();
         {
             int n = 0;
             for (VNCServer *s in gServers) {
@@ -1328,19 +926,14 @@ static void VNCInit(void) {
                                              (int64_t)([msd doubleValue] * NSEC_PER_MSEC)),
                                dispatch_get_main_queue(), ^{
                     @try {
-                        VNCLog(@"decrypt retry @%.1fs", [msd doubleValue] / 1000.0);
+                        id t = [NSValueTransformer valueTransformerForName:@"CryptoStringTransformer"];
+                        VNCLog(@"decrypt retry @%.1fs transformer=%@",
+                               [msd doubleValue] / 1000.0,
+                               t ? NSStringFromClass([t class]) : @"(nil)");
                         VNCReloadServers(NO);
                     } @catch (NSException *e) {}
                 });
             }
-            // ★ 定时刷新标记：探测是异步的、列表滚动会换 label → 每 1.5 秒重定位
-            [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
-                VNCRefreshMarks();
-            }];
-            // ★ OCR 每 2 秒跑一次（列表页文字不在辅助功能树 → 只能识别）
-            [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
-                VNCRunOCR();
-            }];
             // ★ 每 4 秒检查 DB 文件是否变化（mtime/size），变了才重读（静默读）
             [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:YES block:^(NSTimer *t) {
                 NSString *dbPath = VNCFindDBPath();

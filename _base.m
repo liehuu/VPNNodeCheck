@@ -1,0 +1,599 @@
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <sqlite3.h>
+#import <NetworkExtension/NetworkExtension.h>
+#import <QuartzCore/QuartzCore.h>
+#import <Vision/Vision.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <string.h>
+#import <strings.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <netinet/tcp.h>
+#import <arpa/inet.h>
+#import <netdb.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <errno.h>
+
+// ============================================================================
+// VPNNodeCheck —— VPN Super (com.mobi.mobilejump.freevpn) 节点真实连通检测
+//
+// 【为什么需要】
+//   IPA 分析结论：
+//     · App 的「延迟」= AppleSimplePing 的 ICMP ping，只测 host 能不能 ping 通
+//     · 真正连接要：拉 .ovpn 配置 + OpenVPN/TunnelKit 握手 + 认证
+//       → 任何一步失败就连不上
+//     · App 的「最快」= 按 ping delay 排序 → ping 快 ≠ 能连上
+//     · App 连不上会自动切服务器，但界面上从不告诉你哪个节点其实连不上
+//
+// 【本插件做什么】
+//   打开 App 后主动对每个节点做 TCP 端口连通测试：
+//     · TCP 能建连 → 节点端口开着，很可能能连（✅）
+//     · TCP 拒绝/超时 → 该节点连不上（❌）
+//   在屏幕顶部浮层显示「可连 / 不可连」结果，与 App 的 ping 延迟对照。
+//   TCP 测试比 ICMP ping 更接近真实（ping 只测 host 可达；TCP 测服务端口）。
+//
+// 【为什么不用 App 内部连接接口】
+//   App 用 Swift（非 @objc）方法 + SwiftUI，运行时无法可靠 hook/调用连接服务。
+//   TCP 探测是纯 socket 操作，独立可靠，打开 App 即可出结果。
+// ============================================================================
+
+// ---- 日志落文件（RootHide 路径重映射：多候选）----
+static NSString *gLogPath = nil;
+
+static BOOL VNCAppend(const char *path, const char *line) {
+    // ★ 日志上限 512KB：超过就截断，只保留最后 200 行
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *ps = [NSString stringWithUTF8String:path];
+        NSDictionary *st = [fm attributesOfItemAtPath:ps error:nil];
+        if (st && [st[NSFileSize] unsignedLongLongValue] > 512 * 1024) {
+            NSString *all = [NSString stringWithContentsOfFile:ps
+                                                     encoding:NSUTF8StringEncoding
+                                                        error:nil];
+            if (all.length) {
+                NSArray *lines = [all componentsSeparatedByString:@"\n"];
+                NSUInteger n = lines.count;
+                if (n > 200) {
+                    all = [[lines subarrayWithRange:NSMakeRange(n - 200, 200)]
+                           componentsJoinedByString:@"\n"];
+                }
+                [all writeToFile:ps atomically:YES
+                        encoding:NSUTF8StringEncoding error:nil];
+            }
+        }
+    } @catch (NSException *e) {}
+    FILE *f = fopen(path, "a");
+    if (!f) return NO;
+    fprintf(f, "%s\n", line);
+    fclose(f);
+    return YES;
+}
+
+static void VNCLog(NSString *fmt, ...) {
+    @try {
+        va_list ap;
+        va_start(ap, fmt);
+        NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        va_end(ap);
+        if (!line) return;
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"MM-dd HH:mm:ss.SSS";
+        NSString *st = [NSString stringWithFormat:@"[%@] %@",
+                        [df stringFromDate:[NSDate date]], line];
+        NSLog(@"%@", st);
+        if (gLogPath) VNCAppend(gLogPath.UTF8String, st.UTF8String);
+    } @catch (NSException *e) {}
+}
+
+static NSString *VNCInitLogPath(void) {
+    NSMutableArray *cands = [NSMutableArray array];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count) {
+        [cands addObject:[paths[0] stringByAppendingPathComponent:@"VPNNodeCheck.txt"]];
+    }
+    paths = NSSearchPathForDirectoriesInDomains(
+        NSCachesDirectory, NSUserDomainMask, YES);
+    if (paths.count) {
+        [cands addObject:[paths[0] stringByAppendingPathComponent:@"VPNNodeCheck.txt"]];
+    }
+    [cands addObject:@"/var/mobile/VPNNodeCheck.txt"];
+    [cands addObject:@"/var/mobile/Documents/VPNNodeCheck.txt"];
+    [cands addObject:@"/tmp/VPNNodeCheck.txt"];
+    for (NSString *c in cands) {
+        if (VNCAppend(c.UTF8String, "=== probe ===")) return c;
+    }
+    return nil;
+}
+
+// ============================================================================
+// 1) 服务器模型 + 读取（CoreData: ServersModel.sqlite, VpnServerEntity）
+// ============================================================================
+@interface VNCServer : NSObject
+@property (nonatomic, copy) NSString *host;
+@property (nonatomic, assign) NSInteger port;
+@property (nonatomic, copy) NSString *clusterName;
+@property (nonatomic, assign) double delay;
+@property (nonatomic, assign) BOOL isVIP;
+@property (nonatomic, copy) NSString *countryCode;
+@property (nonatomic, copy) NSString *aliasName;
+@property (nonatomic, assign) NSInteger number;
+@property (nonatomic, assign) NSInteger serverNumber;
+@end
+@implementation VNCServer
+@end
+
+// ★ 解密 ZHOST：App 在模型里给 host 属性指定了 CryptoStringTransformer
+//   （NSValueTransformer），它注册在 NSValueTransformer 表里，运行期能取到，
+//   调 reverseTransformedValue: 就是解密。
+//   sqlite 里读出来的是「密文转 UTF8 的乱码」，真正的值要用 NSData 传进去。
+static id VNCDecryptHost(NSData *cipherData) {
+    if (!cipherData) return nil;
+    @try {
+        // ★ 不缓存失败：transformer 是 App 启动后才注册的，构造函数里太早
+        id t = [NSValueTransformer valueTransformerForName:@"CryptoStringTransformer"];
+        if (!t) {
+            static BOOL once = NO;
+            if (!once) { once = YES; VNCLog(@"CryptoStringTransformer: (not found yet)"); }
+            return nil;
+        }
+        static BOOL logged_once = NO;
+        if (!logged_once) {
+            logged_once = YES;
+            VNCLog(@"CryptoStringTransformer: %@", NSStringFromClass([t class]));
+        }
+        if (![t respondsToSelector:@selector(reverseTransformedValue:)]) return nil;
+        id out = [t reverseTransformedValue:cipherData];
+        if ([out isKindOfClass:[NSString class]]) return out;
+        if ([out isKindOfClass:[NSData class]]) {
+            return [[NSString alloc] initWithData:(NSData *)out encoding:NSUTF8StringEncoding];
+        }
+    } @catch (NSException *e) {
+        VNCLog(@"decrypt host exception: %@", e);
+    }
+    return nil;
+}
+
+// ★★ 1.0.2：CoreData 模型版本不匹配（NSCocoaErrorDomain 134100）→ 改为 sqlite3 直查
+//   App 的 ServersModel.sqlite 是 CoreData 格式（表名 ZVPNMAX...，列名 ZHOST 等），
+//   用 sqlite3 C API 直接 SELECT 绕开模型版本问题。
+
+// 找一个列名（CoreData 列名大写、前缀 Z；实体前缀不确定）
+static NSString *VNCSQLiteFindColumn(sqlite3 *db, const char *table,
+                                    const char *wantedUpper) {
+    NSString *found = nil;
+    NSString *q = [NSString stringWithFormat:
+        @"SELECT name FROM PRAGMA_TABLE_INFO('%s')", table];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *nm = (const char *)sqlite3_column_text(st, 0);
+            if (nm && strcasecmp(nm, wantedUpper) == 0) {
+                found = [NSString stringWithUTF8String:nm];
+                break;
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    return found;
+}
+
+static void VNCLogTables(sqlite3 *db) {
+    static BOOL done = NO; if (done) return; done = YES;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT name FROM sqlite_master WHERE type='table'", -1, &st, NULL) != SQLITE_OK)
+        return;
+    NSMutableArray *ts = [NSMutableArray array];
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *nm = (const char *)sqlite3_column_text(st, 0);
+        if (nm) [ts addObject:[NSString stringWithUTF8String:nm]];
+    }
+    sqlite3_finalize(st);
+    VNCLog(@"sqlite tables: %@", [ts componentsJoinedByString:@" | "]);
+}
+
+static void VNCLogAllColumns(sqlite3 *db, NSString *table) {
+    static BOOL done = NO; if (done) return; done = YES;
+    NSString *q = [NSString stringWithFormat:@"SELECT name FROM PRAGMA_TABLE_INFO('%@')", table];
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) != SQLITE_OK) return;
+    NSMutableArray *cs = [NSMutableArray array];
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *nm = (const char *)sqlite3_column_text(st, 0);
+        if (nm) [cs addObject:[NSString stringWithUTF8String:nm]];
+    }
+    sqlite3_finalize(st);
+    VNCLog(@"cols of %@: %@", table, [cs componentsJoinedByString:@" | "]);
+}
+
+static BOOL gQuietRead = NO;   // true：重读时静默（不打日志）
+
+// 找 ServersModel.sqlite 路径（和 App 同容器）
+static NSString *VNCFindDBPath(void) {
+    static NSString *cached = nil;
+    if (cached.length) return cached;
+    for (NSNumber *nd in @[@(NSApplicationSupportDirectory),
+                           @(NSDocumentDirectory)]) {
+        NSArray *dirs = NSSearchPathForDirectoriesInDomains(
+            (NSSearchPathDirectory)[nd integerValue], NSUserDomainMask, YES);
+        if (!dirs.count) continue;
+        NSEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:dirs[0]];
+        for (NSString *rel in e) {
+            if ([rel hasSuffix:@"ServersModel.sqlite"]) {
+                cached = [dirs[0] stringByAppendingPathComponent:rel];
+                return cached;
+            }
+        }
+    }
+    return nil;
+}
+
+static BOOL VNCHostLooksValid(NSString *host);
+
+static void VNCBuildNameIndex(void);
+static void VNCRunProbes(void);
+
+static NSArray<VNCServer *> *VNCReadServers(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    @try {
+        NSString *sqlitePath = VNCFindDBPath();
+        if (!gQuietRead) VNCLog(@"sqlite path: %@", sqlitePath ?: @"(nil)");
+        if (!sqlitePath) return out;
+
+        sqlite3 *db = NULL;
+        if (sqlite3_open_v2(sqlitePath.UTF8String, &db,
+                            SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+            VNCLog(@"sqlite open failed: %s", db ? sqlite3_errmsg(db) : "?");
+            if (db) sqlite3_close(db);
+            return out;
+        }
+        VNCLogTables(db);
+
+        // 找 VpnServerEntity 对应的表（CoreData 表名 = Z前缀 + 大写实体名）
+        NSString *table = nil;
+        {
+            sqlite3_stmt *st = NULL;
+            if (sqlite3_prepare_v2(db,
+                  "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z%%'",
+                  -1, &st, NULL) == SQLITE_OK) {
+                while (sqlite3_step(st) == SQLITE_ROW) {
+                    const char *nm = (const char *)sqlite3_column_text(st, 0);
+                    if (!nm) continue;
+                    NSString *n = [NSString stringWithUTF8String:nm];
+                    if ([n.uppercaseString containsString:@"VPNSERVER"]) { table = n; break; }
+                    if ([n.uppercaseString containsString:@"SERVER"] && !table) table = n;
+                }
+                sqlite3_finalize(st);
+            }
+        }
+        if (!table) { VNCLog(@"no server table found"); sqlite3_close(db); return out; }
+        if (!gQuietRead) VNCLog(@"table: %@", table);
+        if (!gQuietRead) VNCLogAllColumns(db, table);
+
+        // 找需要的列
+        NSString *cHost = VNCSQLiteFindColumn(db, table.UTF8String, "ZHOST");
+        NSString *cPort = VNCSQLiteFindColumn(db, table.UTF8String, "ZPORT");
+        NSString *cCluster = VNCSQLiteFindColumn(db, table.UTF8String, "ZCLUSTERNAME");
+        NSString *cDelay = VNCSQLiteFindColumn(db, table.UTF8String, "ZDELAY");
+        NSString *cVIP = VNCSQLiteFindColumn(db, table.UTF8String, "ZVIP");
+        NSString *cCountry = VNCSQLiteFindColumn(db, table.UTF8String, "ZCOUNTRYCODE");
+        NSString *cAlias = VNCSQLiteFindColumn(db, table.UTF8String, "ZALIASNAME");
+        NSString *cPK = VNCSQLiteFindColumn(db, table.UTF8String, "Z_PK");
+        NSString *cNumber = VNCSQLiteFindColumn(db, table.UTF8String, "ZNUMBER");
+        NSString *cSrvNumber = VNCSQLiteFindColumn(db, table.UTF8String, "ZSERVERNUMBER");
+        if (!gQuietRead) VNCLog(@"cols: host=%@ cluster=%@ delay=%@ alias=%@ pk=%@",
+               cHost, cCluster, cDelay, cAlias, cPK);
+
+        NSMutableString *q = [NSMutableString stringWithFormat:@"SELECT "];
+        NSMutableArray *cols = [NSMutableArray array];
+        for (NSString *c in @[cPK ?: @"", cHost ?: @"", cPort ?: @"", cCluster ?: @"",
+                              cDelay ?: @"", cVIP ?: @"", cCountry ?: @"",
+                              cAlias ?: @"", cNumber ?: @"", cSrvNumber ?: @""]) {
+            if (c.length) [cols addObject:c];
+        }
+        if (cols.count == 0) { sqlite3_close(db); return out; }
+        [q appendString:[cols componentsJoinedByString:@","]];
+        [q appendFormat:@" FROM %@", table];
+
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, q.UTF8String, -1, &st, NULL) != SQLITE_OK) {
+            VNCLog(@"prepare err: %s", sqlite3_errmsg(db));
+            sqlite3_close(db);
+            return out;
+        }
+        NSMutableDictionary<NSNumber *, VNCServer *> *byPK = [NSMutableDictionary dictionary];
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            VNCServer *sv = [VNCServer new];
+            int i = 0;
+            NSInteger pk = 0;
+            if (cPK) { pk = (NSInteger)sqlite3_column_int64(st, i++); }
+            if (cHost) {
+                // ★ ZHOST 是 CryptoStringTransformer 加密的 → 用 blob 取原始字节解密
+                int bytes = sqlite3_column_bytes(st, i);
+                const void *blob = sqlite3_column_blob(st, i);
+                i++;
+                NSData *raw = (blob && bytes > 0) ? [NSData dataWithBytes:blob length:bytes] : nil;
+                NSString *dec = nil;
+                @try { dec = [VNCDecryptHost(raw) copy]; } @catch (NSException *e) {}
+                if (dec.length) {
+                    sv.host = dec;
+                    static int decLogN = 0;
+                    if (raw && decLogN < 3) {
+                        decLogN++;
+                        VNCLog(@"host decrypted: %@ (%lu bytes)", dec, (unsigned long)raw.length);
+                    }
+                } else {
+                    // 解密失败：退回旧的 text 读法（乱码），保持现有逻辑不崩
+                    const char *t = (const char *)sqlite3_column_text(st, i - 1);
+                    sv.host = (t && strlen(t)) ? [NSString stringWithUTF8String:t] : @"";
+                    static int failN = 0;
+                    if (raw && failN < 3) { failN++;
+                        VNCLog(@"host decrypt FAILED (%lu bytes)", (unsigned long)raw.length); }
+                }
+            }
+            if (cPort) { sv.port = sqlite3_column_int64(st, i++); }
+            if (cCluster) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.clusterName = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cDelay) { sv.delay = sqlite3_column_double(st, i++); }
+            if (cVIP) { sv.isVIP = sqlite3_column_int(st, i++) != 0; }
+            if (cCountry) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.countryCode = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cAlias) { const char *t = (const char *)sqlite3_column_text(st, i++);
+                sv.aliasName = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cNumber) { sv.number = (NSInteger)sqlite3_column_int64(st, i++); }
+            if (cSrvNumber) { sv.serverNumber = (NSInteger)sqlite3_column_int64(st, i++); }
+            if (sv.host.length) [out addObject:sv];
+            if (pk) byPK[@(pk)] = sv;
+        }
+        sqlite3_finalize(st);
+
+        // ★ 端口在 ZVPNSERVICEENTITY（ZPORTS 数组 + ZSERVER 外键）
+        {
+            NSString *svcTable = nil;
+            sqlite3_stmt *st2 = NULL;
+            if (sqlite3_prepare_v2(db,
+                  "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z%'",
+                  -1, &st2, NULL) == SQLITE_OK) {
+                while (sqlite3_step(st2) == SQLITE_ROW) {
+                    const char *nm = (const char *)sqlite3_column_text(st2, 0);
+                    if (!nm) continue;
+                    NSString *n = [NSString stringWithUTF8String:nm];
+                    if ([n.uppercaseString containsString:@"VPNSERVICE"]) { svcTable = n; break; }
+                }
+                sqlite3_finalize(st2);
+            }
+            if (!gQuietRead) VNCLog(@"service table: %@", svcTable ?: @"(none)");
+            if (svcTable) {
+                if (!gQuietRead) VNCLogAllColumns(db, svcTable);
+                NSString *cPorts = VNCSQLiteFindColumn(db, svcTable.UTF8String, "ZPORTS");
+                NSString *cFK = nil;
+                for (NSString *cand in @[@"ZSERVER", @"ZSERVERS", @"ZVPNSERVER"]) {
+                    cFK = VNCSQLiteFindColumn(db, svcTable.UTF8String, cand.UTF8String);
+                    if (cFK) break;
+                }
+                if (!gQuietRead) VNCLog(@"svc cols: ports=%@ fk=%@", cPorts, cFK);
+                if (cPorts && cFK) {
+                    NSString *qs = [NSString stringWithFormat:@"SELECT %@,%@ FROM %@", cFK, cPorts, svcTable];
+                    sqlite3_stmt *st3 = NULL;
+                    if (sqlite3_prepare_v2(db, qs.UTF8String, -1, &st3, NULL) == SQLITE_OK) {
+                        int once = 0;
+                        while (sqlite3_step(st3) == SQLITE_ROW) {
+                            NSInteger fk = (NSInteger)sqlite3_column_int64(st3, 0);
+                            int bytes = sqlite3_column_bytes(st3, 1);
+                            const void *blob = sqlite3_column_blob(st3, 1);
+                            if (bytes <= 0 || !blob) continue;
+                            NSData *raw = [NSData dataWithBytes:blob length:bytes];
+                            if (once < 2) {
+                                once++;
+                                if (!gQuietRead) VNCLog(@"ports raw(%lu bytes) head=%@", (unsigned long)bytes,
+                                       [raw subdataWithRange:NSMakeRange(0, MIN((NSUInteger)24, (NSUInteger)bytes))]);
+                            }
+                            NSArray *arr = nil;
+                            @try {
+                                id un = [NSKeyedUnarchiver unarchiveObjectWithData:raw];
+                                if ([un isKindOfClass:[NSArray class]]) arr = (NSArray *)un;
+                            } @catch (NSException *e) {}
+                            if (!arr) {
+                                @try {
+                                    id pl = [NSPropertyListSerialization propertyListWithData:raw
+                                              options:NSPropertyListImmutable format:NULL error:NULL];
+                                    if ([pl isKindOfClass:[NSArray class]]) arr = (NSArray *)pl;
+                                } @catch (NSException *e) {}
+                            }
+                            {
+                                static int dbgN = 0;
+                                if (dbgN < 3) {
+                                    dbgN++;
+                                    VNCLog(@"ports fk=%ld arr=%@ first=%@", (long)fk,
+                                           arr ? @(arr.count) : @"nil",
+                                           arr.firstObject ?: @"nil");
+                                }
+                            }
+                            if (arr.count > 0) {
+                                id first = arr.firstObject;
+                                if ([first isKindOfClass:[NSNumber class]]) {
+                                    VNCServer *sv = byPK[@(fk)];
+                                    if (sv) sv.port = [first integerValue];
+                                } else if ([first isKindOfClass:[NSString class]]) {
+                                    VNCServer *sv = byPK[@(fk)];
+                                    if (sv) sv.port = [first integerValue];
+                                }
+                            }
+                        }
+                        sqlite3_finalize(st3);
+                    }
+                }
+            }
+        }
+        sqlite3_close(db);
+        {
+            static int n=0;
+            if (n<2) {
+                n++;
+                NSInteger withPort = 0, withHost = 0;
+                for (VNCServer *sv in out) {
+                    if (sv.port > 0) withPort++;
+                    if (VNCHostLooksValid(sv.host)) withHost++;
+                }
+                VNCLog(@"servers loaded: %lu (withPort=%ld withValidHost=%ld)",
+                       (unsigned long)out.count, (long)withPort, (long)withHost);
+            }
+        }
+    } @catch (NSException *e) {
+        VNCLog(@"read servers exception: %@", e);
+    }
+    return out;
+}
+
+// ============================================================================
+// 2) 主动 TCP 连通探测：connect(host, port) 超时 2 秒
+// ============================================================================
+static BOOL VNCTCPProbe(NSString *host, NSInteger port, int timeoutSec) {
+    if (!host.length || port <= 0) return NO;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%ld", (long)port);
+    if (getaddrinfo(host.UTF8String, portStr, &hints, &res) != 0 || !res) return NO;
+
+    BOOL ok = NO;
+    for (struct addrinfo *p = res; p && !ok; p = p->ai_next) {
+        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) continue;
+        int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int r = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (r == 0) {
+            ok = YES;
+        } else if (errno == EINPROGRESS) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            struct timeval tv;
+            tv.tv_sec = timeoutSec;
+            tv.tv_usec = 0;
+            if (select(fd + 1, NULL, &wfds, NULL, &tv) > 0) {
+                int soErr = 0;
+                socklen_t len = sizeof(soErr);
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len);
+                if (soErr == 0) ok = YES;
+            }
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+// ============================================================================
+// 2.5) 读系统 VPN 配置：App 用 NEVPNManager + NEVPNProtocolIKEv2 装个人 VPN
+//      连上后 设置->VPN->个人VPN 能看到该配置，serverAddress 就是当前节点 host
+//      → 这是「真连通」节点的直接证据
+// ============================================================================
+static void VNCOnActiveVPNHost(NSString *host);
+
+static NSString *VNCReadActiveVPNHost(void) {
+    @try {
+        NEVPNManager *mgr = [NEVPNManager sharedManager];
+        if (!mgr) return nil;
+        [mgr loadFromPreferencesWithCompletionHandler:^(NSError *err) {
+            if (err) { VNCLog(@"NEVPNManager load err: %@", err); return; }
+            id proto = mgr.protocolConfiguration;
+            if (!proto) {
+                VNCLog(@"NEVPNManager: no protocolConfiguration (no profile installed)");
+                return;
+            }
+            NSString *sr = nil;
+            @try { sr = [proto valueForKey:@"serverAddress"]; } @catch (NSException *e) {}
+            VNCLog(@"NEVPNManager: proto=%@ serverAddress=%@ enabled=%d status=%ld",
+                   NSStringFromClass([proto class]), sr ?: @"(nil)",
+                   (int)mgr.enabled,
+                   (long)[[NEVPNManager sharedManager].connection status]);
+            if (sr.length) VNCOnActiveVPNHost(sr);
+        }];
+    } @catch (NSException *e) {
+        VNCLog(@"readActiveVPNHost exception: %@", e);
+    }
+    return nil;
+}
+
+// ============================================================================
+// 3) 探测结果表 + 后台探测
+// ============================================================================
+// 系统 VPN 当前的 host（NEVPNManager.serverAddress 读到的）
+static NSString *gActiveVPNHost = nil;
+
+// ============================================================================
+static NSMutableArray<VNCServer *> *gServers = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
+static BOOL gProbing = NO;
+static NSArray<VNCServer *> *gProbeTargets = nil;
+
+static void VNCUpdateBar(void);
+
+static void VNCOnActiveVPNHost(NSString *host) {
+    if (host.length == 0) return;
+    @try {
+        gActiveVPNHost = host;
+        // 把该 host 标成「真连通」（系统 VPN 当前连着的就是这个）
+        VNCLog(@"system VPN active host: %@", host);
+        // 在结果表里标 ok（若该 host 在列表里）
+        @synchronized (gProbeResults) {
+            if (!gProbeResults) gProbeResults = [NSMutableDictionary dictionary];
+            gProbeResults[host] = @YES;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
+    } @catch (NSException *e) {}
+}
+
+static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv);
+
+static NSArray<VNCServer *> *VNCSelectProbeTargets(void);
+
+static void VNCRunProbes(void) {
+    if (gProbing) return;
+    gProbing = YES;
+    NSArray *servers = VNCSelectProbeTargets();
+    gProbeTargets = servers;
+    // 清掉上一轮的结果（服务器/范围可能变了）
+    @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
+    NSArray *sorted = servers;
+    if (sorted.count == 0) { gProbing = NO; return; }
+    // ★ 并发上限 8：太多会拖慢/触发限流，太少太慢
+    dispatch_semaphore_t sem = dispatch_semaphore_create(8);
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    for (VNCServer *s in sorted) {
+        if (!s.host.length || s.port <= 0) continue;
+        dispatch_group_enter(grp);
+        dispatch_async(q, ^{
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            BOOL ok = VNCTCPProbe(s.host, s.port, 2);
+            dispatch_semaphore_signal(sem);
+            @synchronized (gProbeResults) {
+                gProbeResults[s.host] = @(ok);
+            }
+            VNCLog(@"probe %@:%ld -> %@", s.host, (long)s.port, ok ? @"OK" : @"FAIL");
+            dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
+            dispatch_group_leave(grp);
+        });
+    }
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        gProbing = NO;
+        VNCUpdateBar();
+        VNCLog(@"probe all done");
+    });
+}
+
+// ============================================================================
+// 4) 顶部浮层 UI（结果面板）
+// ============================================================================
+@@TAIL@@

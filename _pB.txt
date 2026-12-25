@@ -1,0 +1,138 @@
+// ============================================================================
+// 本地化名解析：UI 显示的是中文城市名（如「US - 凤凰城」），
+// 而 aliasName 是英文（如 "US-Phoenix-3"）。
+// 读 App 的 ServerList.strings（zh-Hans.lproj）把英文城市映射成中文。
+//   key 形如 "US::Phoenix::" -> "凤凰城"，"US::::" -> "美国"
+// ============================================================================
+static NSDictionary *gLocTable = nil;
+
+static NSDictionary *VNCLoadLocTable(void) {
+    if (gLocTable) return gLocTable;
+    @try {
+        NSBundle *main = [NSBundle mainBundle];
+        // ServerListUI_ServerListUI.bundle
+        NSString *bundlePath = nil;
+        for (NSString *name in @[@"ServerListUI_ServerListUI", @"ServerListUI"]) {
+            bundlePath = [main pathForResource:name ofType:@"bundle"];
+            if (bundlePath) break;
+        }
+        if (!bundlePath) {
+            VNCLog(@"ServerListUI bundle not found");
+            return nil;
+        }
+        NSBundle *b = [NSBundle bundleWithPath:bundlePath];
+        // 优先当前语言，其次 zh-Hans
+        NSString *lp = [b preferredLocalizations].firstObject ?: @"zh-Hans";
+        NSString *p = [b pathForResource:@"ServerList" ofType:@"strings" inDirectory:nil forLocalization:lp];
+        if (!p) p = [b pathForResource:@"ServerList" ofType:@"strings" inDirectory:nil forLocalization:@"zh-Hans"];
+        if (!p) p = [b pathForResource:@"ServerList" ofType:@"strings" inDirectory:nil forLocalization:@"en"];
+        if (!p) { VNCLog(@"ServerList.strings not found in %@", lp); return nil; }
+        gLocTable = [NSDictionary dictionaryWithContentsOfFile:p];
+        VNCLog(@"loc table loaded: %@ (%lu entries)", p, (unsigned long)gLocTable.count);
+    } @catch (NSException *e) {
+        VNCLog(@"load loc table exception: %@", e);
+    }
+    return gLocTable;
+}
+
+// 把 aliasName（"US-Phoenix-3"）转成 UI 可能显示的中文串
+// 返回可能的多个候选（"凤凰城"、"美国 - 凤凰城"、"US - 凤凰城"…）
+static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv) {
+    NSMutableArray *cands = [NSMutableArray array];
+    if (!sv.aliasName.length) return cands;
+    NSDictionary *t = VNCLoadLocTable();
+    if (!t) return cands;
+    // aliasName 形如 "US-Phoenix-3" → 拆成 country / city / num
+    NSArray *parts = [sv.aliasName componentsSeparatedByString:@"-"];
+    if (parts.count >= 2) {
+        NSString *country = parts[0];
+        NSString *city = parts[1];
+        // 剩余部分是编号（"122" 之类）
+        NSString *num = (parts.count >= 3) ? parts[2] : @"";
+        NSString *cnCountry = t[[NSString stringWithFormat:@"%@::::", country]] ?: country;
+        NSString *cnCity = t[[NSString stringWithFormat:@"%@::%@::", country, city]] ?: city;
+        // 各种 UI 可能拼接形式
+        [cands addObject:cnCity];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, cnCity]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, cnCity]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@ - %@", cnCountry, cnCity, num]];
+        [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, num]];
+        // ★ UI 显示的编号来自 number / serverNumber 列（不一定等于 aliasName 第三段）
+        NSMutableSet *nums = [NSMutableSet set];
+        if (num.length) [nums addObject:num];
+        if (sv.number > 0) [nums addObject:[NSString stringWithFormat:@"%ld", (long)sv.number]];
+        if (sv.serverNumber > 0) [nums addObject:[NSString stringWithFormat:@"%ld", (long)sv.serverNumber]];
+        for (NSString *n in nums) {
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, n]];
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, n]];
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, n]];
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, n]];
+        }
+    }
+    return cands;
+}
+
+// 文字归一化：去空格/连字符/全角标点 + 小写（UI 与 aliasName 写法差异）
+static NSString *VNCNormText(NSString *t) {
+    if (!t.length) return @"";
+    NSMutableString *m = [t mutableCopy];
+    NSArray *strip = @[ @" ", @"\u3000", @"-", @"－", @"—", @"–", @"_",
+                        @":", @"：", @",", @"，", @".", @"·",
+                        @"•", @"●", @"·", @"《", @"》", @"(", @")", @"（", @"）",
+                        @"“", @"”", @"\"", @"'", @"\n" ];
+    for (NSString *ch in strip) {
+        NSRange r = [m rangeOfString:ch];
+        while (r.location != NSNotFound) {
+            [m replaceCharactersInRange:r withString:@""];
+            r = [m rangeOfString:ch];
+        }
+    }
+    return [m lowercaseString];
+}
+
+// 名称索引：归一化名字 -> 服务器数组（唯一才用）
+static NSDictionary<NSString *, NSArray<VNCServer *> *> *gNameIndex = nil;
+
+static void VNCBuildDisplayNames(void) {
+    for (VNCServer *sv in gServers) {
+        if (!sv.displayName.length) sv.displayName = VNCDisplayNameFor(sv);
+    }
+}
+
+// 重读 DB 并重载（静默）；返回 YES 表示 gServers 变了
+static BOOL VNCReloadServers(BOOL quiet) {
+    BOOL wasQuiet = gQuietRead;
+    if (quiet) gQuietRead = YES;
+    NSArray *fresh = VNCReadServers();
+    gQuietRead = wasQuiet;
+    if (fresh.count == 0) return NO;
+    BOOL changed = NO;
+    if (fresh.count != gServers.count) changed = YES;
+    else {
+        for (NSUInteger i = 0; i < fresh.count; i++) {
+            VNCServer *a = gServers[i], *b = fresh[i];
+            if (![a.host isEqualToString:b.host] || a.port != b.port) { changed = YES; break; }
+        }
+    }
+    if (!changed) return NO;
+    gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+    VNCBuildDisplayNames();
+    VNCRunProbes();
+    return YES;
+}
+
+
+// 判断 host 是否像正常的 IP / 域名（加密后的乱码不是）
+static BOOL VNCHostLooksValid(NSString *host) {
+    if (!host.length || host.length > 60) return NO;
+    // 只允许 [0-9a-zA-Z.-] 且必须含 '.' 或 ':'（IP/域名）
+    NSCharacterSet *okc = [NSCharacterSet characterSetWithCharactersInString:
+        @"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:_"];
+    if ([host rangeOfCharacterFromSet:[okc invertedSet]].location != NSNotFound) return NO;
+    if ([host rangeOfString:@"."].location == NSNotFound &&
+        [host rangeOfString:@":"].location == NSNotFound) return NO;
+    return YES;
+}

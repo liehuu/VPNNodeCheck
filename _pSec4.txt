@@ -1,0 +1,165 @@
+
+// ============================================================================
+// 4) 顶部浮层 UI + 结果面板
+//     ★ v1.4：放弃「在 App 列表每行贴 ✅」（SwiftUI 不暴露行文字，OCR 也靠运气）
+//       改为：顶部 banner 显示汇总，点击展开自己的结果面板（按可连/延迟排序）
+// ============================================================================
+static UIView *gBar = nil;
+static UILabel *gBarLabel = nil;
+static UIView *gPanelBg = nil;     // 展开的黑色面板
+static BOOL gPanelOpen = NO;
+
+// 点击处理 target（target-action，兼容所有 iOS）
+@interface VNCButtonTarget : NSObject
+@property (nonatomic, copy) void (^onTap)(void);
+- (void)tapped;
+@end
+@implementation VNCButtonTarget
+- (void)tapped { if (self.onTap) self.onTap(); }
+@end
+static VNCButtonTarget *gCloseTarget = nil;
+static VNCButtonTarget *gOpenTarget = nil;
+
+// 把 gProbeTargets（或 gServers）排成「可连在前，其次 delay 小」的列表
+static NSArray<VNCServer *> *VNCSortedProbeList(void) {
+    NSArray *src = gProbeTargets.count ? gProbeTargets : gServers;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:src.count];
+    for (VNCServer *sv in src) if (sv.displayName.length) [arr addObject:sv];
+    if (arr.count == 0) return src;
+    [arr sortUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
+        BOOL oa = NO, ob = NO;
+        @synchronized (gProbeResults) {
+            oa = gProbeResults[a.host].boolValue;
+            ob = gProbeResults[b.host].boolValue;
+        }
+        if (oa != ob) return oa ? NSOrderedAscending : NSOrderedDescending;
+        double da = a.delay > 0 ? a.delay : 99999;
+        double db = b.delay > 0 ? b.delay : 99999;
+        return da < db ? NSOrderedAscending : (da > db ? NSOrderedDescending : NSOrderedSame);
+    }];
+    return arr;
+}
+
+static void VNCPanelClose(void) {
+    @try { [gPanelBg removeFromSuperview]; } @catch (NSException *e) {}
+    gPanelBg = nil;
+    gPanelOpen = NO;
+    VNCLog(@"panel closed");
+}
+
+static void VNCPanelOpen(UIWindow *win) {
+    if (!win || gPanelBg) return;
+    @try {
+        CGFloat W = win.bounds.size.width, H = win.bounds.size.height;
+        CGFloat y0 = 34, ph = H - y0 - 20;
+        gPanelBg = [[UIView alloc] initWithFrame:CGRectMake(0, y0, W, ph)];
+        gPanelBg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.93];
+        gPanelBg.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
+
+        // 顶部关闭条
+        UIButton *close = [UIButton buttonWithType:UIButtonTypeCustom];
+        close.frame = CGRectMake(0, 0, W, 30);
+        close.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+        [close setTitle:@"✕ 关闭（点这里）" forState:UIControlStateNormal];
+        [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        close.titleLabel.font = [UIFont systemFontOfSize:12];
+        if (!gCloseTarget) gCloseTarget = [VNCButtonTarget new];
+        gCloseTarget.onTap = ^{ VNCPanelClose(); };
+        [close addTarget:gCloseTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+        [gPanelBg addSubview:close];
+
+        // 列表文字
+        NSMutableString *sb = [NSMutableString string];
+        NSUInteger okN = 0;
+        NSArray *arr = VNCSortedProbeList();
+        for (VNCServer *sv in arr) {
+            BOOL ok = NO;
+            @synchronized (gProbeResults) { ok = gProbeResults[sv.host].boolValue; }
+            if (ok) okN++;
+            NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
+            NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
+            [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
+             ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
+        }
+        NSString *header = [NSString stringWithFormat:@"可连 %lu / 共 %lu\n\n",
+                            (unsigned long)okN, (unsigned long)arr.count];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 38, W - 20, ph - 50)];
+        lb.numberOfLines = 0;
+        lb.font = [UIFont systemFontOfSize:11];
+        lb.textColor = [UIColor whiteColor];
+        lb.backgroundColor = [UIColor clearColor];
+        lb.text = [header stringByAppendingString:sb];
+        lb.userInteractionEnabled = NO;
+        [gPanelBg addSubview:lb];
+        [win addSubview:gPanelBg];
+        gPanelOpen = YES;
+        VNCLog(@"panel opened rows=%lu ok=%lu", (unsigned long)arr.count, (unsigned long)okN);
+    } @catch (NSException *e) {
+        VNCLog(@"panel ex: %@", e);
+    }
+}
+
+static void VNCInstallBar(UIWindow *window) {
+    if (!window || gBar) return;
+    @try {
+        UIView *host = window.rootViewController.view ?: window;
+        if (!host) return;
+        CGFloat h = 34;
+        gBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, host.bounds.size.width, h)];
+        gBar.backgroundColor = [UIColor colorWithRed:0 green:0.3 blue:0 alpha:0.85];
+        gBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+        gBarLabel = [[UILabel alloc] initWithFrame:
+                     CGRectMake(10, 0, host.bounds.size.width - 20, h)];
+        gBarLabel.textColor = [UIColor whiteColor];
+        gBarLabel.font = [UIFont systemFontOfSize:12];
+        gBarLabel.adjustsFontSizeToFitWidth = YES;
+        gBarLabel.text = @"VPNNodeCheck 就绪，正在探测…";
+        gBarLabel.userInteractionEnabled = NO;
+        [gBar addSubview:gBarLabel];
+
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.frame = gBar.bounds;
+        btn.backgroundColor = [UIColor clearColor];
+        __weak UIWindow *weakWin = window;
+        if (!gOpenTarget) gOpenTarget = [VNCButtonTarget new];
+        gOpenTarget.onTap = ^{
+            UIWindow *w = weakWin;
+            for (UIWindow *ww in [UIApplication sharedApplication].windows) {
+                if (ww.isKeyWindow) { w = ww; break; }
+            }
+            if (gPanelOpen) VNCPanelClose();
+            else VNCPanelOpen(w);
+        };
+        [btn addTarget:gOpenTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+        [gBar addSubview:btn];
+        [host addSubview:gBar];
+        VNCLog(@"bar installed (tap = panel)");
+    } @catch (NSException *e) {}
+}
+
+static void VNCUpdateBar(void) {
+    static CFTimeInterval last = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - last < 0.3) return;
+    last = now;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gBarLabel) return;
+        NSInteger total = gProbeTargets.count;
+        if (total == 0) total = gServers.count;
+        NSInteger done = 0, okCount = 0;
+        @synchronized (gProbeResults) {
+            for (NSString *h in gProbeResults.allKeys) {
+                done++;
+                if (gProbeResults[h].boolValue) okCount++;
+            }
+        }
+        NSString *txt = (done < total)
+            ? [NSString stringWithFormat:@"探测中 %ld/%ld 可连 %ld  ▾点我展开",
+               (long)done, (long)total, (long)okCount]
+            : [NSString stringWithFormat:@"探测完成 可连 %ld/%ld  ▾点我展开",
+               (long)okCount, (long)total];
+        gBarLabel.text = txt;
+    });
+}
+

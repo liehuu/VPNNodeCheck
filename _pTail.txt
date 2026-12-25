@@ -1,0 +1,73 @@
+// ============================================================================
+// 5) ctor
+// ============================================================================
+__attribute__((constructor))
+static void VNCInit(void) {
+    @autoreleasepool {
+        gLogPath = VNCInitLogPath();
+        VNCLog(@"=== VPNNodeCheck LOADED (pid=%d) ===", getpid());
+        VNCLog(@"log path: %@", gLogPath ?: @"(nil)");
+        gProbeResults = [NSMutableDictionary dictionary];
+
+        gServers = [VNCReadServers() mutableCopy] ?: [NSMutableArray array];
+        VNCLog(@"servers=%lu", (unsigned long)gServers.count);
+        VNCBuildDisplayNames();
+        {
+            int n = 0;
+            for (VNCServer *s in gServers) {
+                if (n++ >= 8) break;
+                VNCLog(@"  server: %@:%ld cluster=%@ delay=%.0f vip=%d",
+                       s.host, (long)s.port, s.clusterName, s.delay, (int)s.isVIP);
+            }
+        }
+
+        // 监听系统 VPN 状态变化（App 连接 IKEv2 时会有）
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NEVPNStatusDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            @try {
+                VNCLog(@"NEVPNStatusDidChange notification");
+                VNCReadActiveVPNHost();
+            } @catch (NSException *e) {}
+        }];
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                if (w.isKeyWindow) { VNCInstallBar(w); break; }
+            }
+            VNCUpdateBar();
+            VNCRunProbes();
+            VNCReadActiveVPNHost();
+            // ★ 解密重试：构造函数里 transformer 可能还没注册（host 是乱码）
+            //   1.5s/3s/6s 各试一次；一旦 host 变成合法 IP → 重载 + 重探
+            for (NSNumber *msd in @[@1500, @3000, @6000]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)([msd doubleValue] * NSEC_PER_MSEC)),
+                               dispatch_get_main_queue(), ^{
+                    @try {
+                        VNCLog(@"decrypt retry @%.1fs", [msd doubleValue] / 1000.0);
+                        VNCReloadServers(NO);
+                    } @catch (NSException *e) {}
+                });
+            }
+            // ★ 每 4 秒检查 DB 文件是否变化（mtime/size），变了才重读（静默读）
+            [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:YES block:^(NSTimer *t) {
+                NSString *dbPath = VNCFindDBPath();
+                if (!dbPath) return;
+                NSDictionary *st = [[NSFileManager defaultManager] attributesOfItemAtPath:dbPath error:nil];
+                NSDate *mt = st[NSFileModificationDate];
+                NSNumber *sz = st[NSFileSize];
+                static NSDate *lastMt = nil;
+                static NSNumber *lastSz = nil;
+                if (lastMt && [lastMt isEqualToDate:mt] && [lastSz isEqualToNumber:sz]) return;
+                lastMt = mt; lastSz = sz;
+                if (VNCReloadServers(YES)) VNCLog(@"db changed -> reload");
+            }];
+        });
+
+        VNCLog(@"init done");
+    }
+}
