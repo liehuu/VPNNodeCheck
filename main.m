@@ -101,6 +101,8 @@ static NSString *VNCInitLogPath(void) {
 @property (nonatomic, assign) BOOL isVIP;
 @property (nonatomic, copy) NSString *countryCode;
 @property (nonatomic, copy) NSString *aliasName;
+@property (nonatomic, assign) NSInteger number;
+@property (nonatomic, assign) NSInteger serverNumber;
 @end
 @implementation VNCServer
 @end
@@ -246,10 +248,12 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
         NSString *cPort = VNCSQLiteFindColumn(db, table.UTF8String, "ZPORT");
         NSString *cCluster = VNCSQLiteFindColumn(db, table.UTF8String, "ZCLUSTERNAME");
         NSString *cDelay = VNCSQLiteFindColumn(db, table.UTF8String, "ZDELAY");
-        NSString *cVIP = VNCSQLiteFindColumn(db, table.UTF8String, "ZISVIPSERVER");
+        NSString *cVIP = VNCSQLiteFindColumn(db, table.UTF8String, "ZVIP");
         NSString *cCountry = VNCSQLiteFindColumn(db, table.UTF8String, "ZCOUNTRYCODE");
         NSString *cAlias = VNCSQLiteFindColumn(db, table.UTF8String, "ZALIASNAME");
         NSString *cPK = VNCSQLiteFindColumn(db, table.UTF8String, "Z_PK");
+        NSString *cNumber = VNCSQLiteFindColumn(db, table.UTF8String, "ZNUMBER");
+        NSString *cSrvNumber = VNCSQLiteFindColumn(db, table.UTF8String, "ZSERVERNUMBER");
         VNCLog(@"cols: host=%@ cluster=%@ delay=%@ alias=%@ pk=%@",
                cHost, cCluster, cDelay, cAlias, cPK);
 
@@ -257,7 +261,7 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
         NSMutableArray *cols = [NSMutableArray array];
         for (NSString *c in @[cPK ?: @"", cHost ?: @"", cPort ?: @"", cCluster ?: @"",
                               cDelay ?: @"", cVIP ?: @"", cCountry ?: @"",
-                              cAlias ?: @""]) {
+                              cAlias ?: @"", cNumber ?: @"", cSrvNumber ?: @""]) {
             if (c.length) [cols addObject:c];
         }
         if (cols.count == 0) { sqlite3_close(db); return out; }
@@ -295,7 +299,9 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                     // 解密失败：退回旧的 text 读法（乱码），保持现有逻辑不崩
                     const char *t = (const char *)sqlite3_column_text(st, i - 1);
                     sv.host = (t && strlen(t)) ? [NSString stringWithUTF8String:t] : @"";
-                    if (raw) VNCLog(@"host decrypt FAILED (%lu bytes)", (unsigned long)raw.length);
+                    static int failN = 0;
+                    if (raw && failN < 3) { failN++;
+                        VNCLog(@"host decrypt FAILED (%lu bytes)", (unsigned long)raw.length); }
                 }
             }
             if (cPort) { sv.port = sqlite3_column_int64(st, i++); }
@@ -307,6 +313,8 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                 sv.countryCode = t ? [NSString stringWithUTF8String:t] : @""; }
             if (cAlias) { const char *t = (const char *)sqlite3_column_text(st, i++);
                 sv.aliasName = t ? [NSString stringWithUTF8String:t] : @""; }
+            if (cNumber) { sv.number = (NSInteger)sqlite3_column_int64(st, i++); }
+            if (cSrvNumber) { sv.serverNumber = (NSInteger)sqlite3_column_int64(st, i++); }
             if (sv.host.length) [out addObject:sv];
             if (pk) byPK[@(pk)] = sv;
         }
@@ -470,6 +478,7 @@ static NSString *gActiveVPNHost = nil;
 static NSMutableArray<VNCServer *> *gServers = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
 static BOOL gProbing = NO;
+static NSArray<VNCServer *> *gProbeTargets = nil;
 
 static void VNCUpdateBar(void);
 
@@ -496,7 +505,11 @@ static void VNCRunProbes(void) {
     if (gProbing) return;
     gProbing = YES;
     NSArray *servers = VNCSelectProbeTargets();
+    gProbeTargets = servers;
+    // 清掉上一轮的结果（服务器/范围可能变了）
+    @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
     NSArray *sorted = servers;
+    if (sorted.count == 0) { gProbing = NO; return; }
     // ★ 并发上限 8：太多会拖慢/触发限流，太少太慢
     dispatch_semaphore_t sem = dispatch_semaphore_create(8);
     dispatch_group_t grp = dispatch_group_create();
@@ -557,8 +570,8 @@ static void VNCAddItem(id obj, CGRect frame, NSString *text, BOOL isView) {
     it->isView = isView;
     NSValue *v = [NSValue valueWithPointer:it];
     [gTextItems addObject:v];
-    if (gTextKeep) [gTextKeep addObject:obj];
-    if (gTextKeep) [gTextKeep addObject:it->text];
+    if (gTextKeep && obj) [gTextKeep addObject:obj];
+    if (gTextKeep && it->text) [gTextKeep addObject:it->text];
 }
 
 static void VNCScanAccessibility(id node, int depth);
@@ -749,8 +762,61 @@ static NSArray<NSString *> *VNCNameCandidates(VNCServer *sv) {
         [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, num]];
         [cands addObject:[NSString stringWithFormat:@"%@ - %@ - %@", cnCountry, cnCity, num]];
         [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, num]];
+        // ★ UI 显示的编号来自 number / serverNumber 列（不一定等于 aliasName 第三段）
+        NSMutableSet *nums = [NSMutableSet set];
+        if (num.length) [nums addObject:num];
+        if (sv.number > 0) [nums addObject:[NSString stringWithFormat:@"%ld", (long)sv.number]];
+        if (sv.serverNumber > 0) [nums addObject:[NSString stringWithFormat:@"%ld", (long)sv.serverNumber]];
+        for (NSString *n in nums) {
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCity, n]];
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", city, n]];
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", cnCountry, n]];
+            [cands addObject:[NSString stringWithFormat:@"%@ - %@", country, n]];
+        }
     }
     return cands;
+}
+
+// 文字归一化：去空格/连字符/全角标点 + 小写（UI 与 aliasName 写法差异）
+static NSString *VNCNormText(NSString *t) {
+    if (!t.length) return @"";
+    NSMutableString *m = [t mutableCopy];
+    NSArray *strip = @[ @" ", @"\u3000", @"-", @"－", @"—", @"–", @"_",
+                        @":", @"：", @",", @"，", @".", @"·" ];
+    for (NSString *ch in strip) {
+        NSRange r = [m rangeOfString:ch];
+        while (r.location != NSNotFound) {
+            [m replaceCharactersInRange:r withString:@""];
+            r = [m rangeOfString:ch];
+        }
+    }
+    return [m lowercaseString];
+}
+
+// 名称索引：归一化名字 -> 服务器数组（唯一才用）
+static NSDictionary<NSString *, NSArray<VNCServer *> *> *gNameIndex = nil;
+
+static void VNCBuildNameIndex(void) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (VNCServer *sv in gServers) {
+        NSMutableSet *keys = [NSMutableSet set];
+        void (^addK)(NSString *) = ^(NSString *k) {
+            if (!k.length) return;
+            NSString *nk = VNCNormText(k);
+            if (nk.length < 2) return;
+            [keys addObject:nk];
+        };
+        addK(sv.aliasName);
+        addK(sv.clusterName);
+        for (NSString *c in VNCNameCandidates(sv)) addK(c);
+        for (NSString *k in keys) {
+            NSMutableArray *a = d[k];
+            if (!a) { a = [NSMutableArray array]; d[k] = a; }
+            [a addObject:sv];
+        }
+    }
+    gNameIndex = d;
+    VNCLog(@"name index: %lu keys", (unsigned long)d.count);
 }
 
 // 判断 host 是否像正常的 IP / 域名（加密后的乱码不是）
@@ -765,7 +831,7 @@ static BOOL VNCHostLooksValid(NSString *host) {
     return YES;
 }
 
-// 刷新所有标记：双树扫描 → 名称匹配 → 在文字右侧摆 ✅/❌
+// 刷新所有标记：双树扫描 + OCR → 归一化名字匹配 → 在文字右侧摆 ✅
 static void VNCRefreshMarks(void) {
     @try {
         if (!gServers || gServers.count == 0) return;
@@ -775,23 +841,36 @@ static void VNCRefreshMarks(void) {
         [gTextItems removeAllObjects];
         [gTextKeep removeAllObjects];
 
-        UIWindow *win = nil;
+        // ★ 扫所有可见 window（列表可能在非 key window / 多窗口）
+        NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
         for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (!w.hidden && w.isKeyWindow) { win = w; break; }
+            if (w && !w.hidden && w.alpha > 0) [wins addObject:w];
         }
-        if (!win) return;
+        if (wins.count == 0) return;
+        for (UIWindow *w in wins) {
+            VNCScanViewTree(w, 0);
+            id ax = nil;
+            @try { ax = [w accessibilityElements]; } @catch (NSException *e) {}
+            if (ax) VNCScanAccessibility(ax, 0);
+        }
 
-        // A) 视图树
-        VNCScanViewTree(win, 0);
-        // B) 辅助功能树（SwiftUI 文字在这里）
-        id ax = nil;
-        @try { ax = [win accessibilityElements]; } @catch (NSException *e) {}
-        if (ax) VNCScanAccessibility(ax, 0);
-
-        // 当前 banner 文字（我自己的 UI，不能当成服务器名）
         NSString *bannerText = gBarLabel ? gBarLabel.text : nil;
 
-        // 诊断：内容变化时打（不只打一次 —— 列表页打开后才会出现服务器文字）
+        // OCR 结果并入
+        NSMutableArray *ocrList = [NSMutableArray array];
+        @synchronized (gOCRItems) { if (gOCRItems) [ocrList addObjectsFromArray:gOCRItems]; }
+        for (NSDictionary *od in ocrList) {
+            NSString *t = od[@"text"];
+            if (!t.length) continue;
+            CGRect fr = CGRectMake([od[@"x"] doubleValue], [od[@"y"] doubleValue],
+                                   [od[@"w"] doubleValue], [od[@"h"] doubleValue]);
+            VNCTextItem *it = (VNCTextItem *)malloc(sizeof(VNCTextItem));
+            it->obj = nil; it->frame = fr; it->text = [t copy]; it->isView = YES;
+            [gTextItems addObject:[NSValue valueWithPointer:it]];
+            [gTextKeep addObject:t];
+        }
+
+        // 诊断：内容变化时打
         static NSString *lastDiag = nil;
         {
             NSMutableArray *ts = [NSMutableArray array];
@@ -806,68 +885,45 @@ static void VNCRefreshMarks(void) {
             }
         }
 
-        // ★ OCR 来的文字（SwiftUI List 行）也参与匹配
-        NSMutableArray *ocrList = [NSMutableArray array];
-        @synchronized (gOCRItems) { if (gOCRItems) [ocrList addObjectsFromArray:gOCRItems]; }
-        // 把 OCR 项也塞进 gTextItems（同一套匹配逻辑），frame 用 OCR 坐标（window 坐标）
-        for (NSDictionary *od in ocrList) {
-            NSString *t = od[@"text"];
-            if (!t.length) continue;
-            CGRect fr = CGRectMake([od[@"x"] doubleValue], [od[@"y"] doubleValue],
-                                   [od[@"w"] doubleValue], [od[@"h"] doubleValue]);
-            // isView=YES 让后面的 CGRect 转换逻辑一致（OCR 是 window 坐标，跳过转换）
-            VNCTextItem *it = (VNCTextItem *)malloc(sizeof(VNCTextItem));
-            it->obj = nil;
-            it->frame = fr;
-            it->text = [t copy];
-            it->isView = YES;
-            NSValue *nv = [NSValue valueWithPointer:it];
-            [gTextItems addObject:nv];
-            [gTextKeep addObject:t];
-        }
+        if (!gNameIndex) VNCBuildNameIndex();
+
         NSMutableArray *wanted = [NSMutableArray array];
         for (NSValue *v in gTextItems) {
             VNCTextItem *it = (VNCTextItem *)v.pointerValue;
             NSString *text = it->text;
-            if (text.length == 0) continue;
+            if (text.length < 2) continue;
             if (bannerText && [text isEqualToString:bannerText]) continue;
             if ([text containsString:@"VPNNodeCheck"]) continue;
-            if ([text containsString:@"延迟"] || [text containsString:@"毫秒"]) continue; // 延迟行不贴
-            // 找匹配的服务器
-            for (VNCServer *sv in gServers) {
-                BOOL hit = NO;
-                if (sv.aliasName.length && [text isEqualToString:sv.aliasName]) hit = YES;
-                else if (sv.clusterName.length && [text isEqualToString:sv.clusterName]) hit = YES;
-                else {
-                    NSArray *cands = VNCNameCandidates(sv);
-                    for (NSString *c in cands) {
-                        if (c.length >= 2 && [text isEqualToString:c]) { hit = YES; break; }
-                        if (c.length >= 3 && [text containsString:c]) { hit = YES; break; }
-                    }
-                }
-                if (hit) {
-                    BOOL ok = (sv.delay > 0);
-                    @synchronized (gProbeResults) {
-                        NSNumber *pv = gProbeResults[sv.host];
-                        if (pv != nil) ok = [pv boolValue];
-                    }
-                    if (!VNCHostLooksValid(sv.host)) ok = (sv.delay > 0);
-                    // OCR/accessibility 都是屏幕坐标；window 全屏时二者相同
-                    CGRect fr = it->frame;
-                    if (CGRectIsEmpty(fr)) continue;
-                    CGRect wr = fr;
-                    // 无 key、❌ 不贴
-                    if (!ok) break;
-                    NSDictionary *d = @{
-                        @"key": [NSString stringWithFormat:@"%@|%.0f|%.0f", text, wr.origin.x, wr.origin.y],
-                        @"x": @(CGRectGetMaxX(wr) + 4),
-                        @"y": @(CGRectGetMidY(wr) - 10),
-                        @"text": @"✅",
-                    };
-                    [wanted addObject:d];
-                    break;
+            if ([text containsString:@"延迟"] || [text containsString:@"毫秒"]) continue;
+
+            NSString *nk = VNCNormText(text);
+            if (nk.length < 2) continue;
+            NSArray<VNCServer *> *hits = gNameIndex[nk];
+            // 也试「前缀去空格」的几种切法（OCR 可能把「- 18」识别成「-18」或断行）
+            if (!hits) {
+                for (NSUInteger cut = 1; cut < nk.length; cut++) {
+                    NSArray *h2 = gNameIndex[[nk substringToIndex:cut]];
+                    if (h2.count == 1) { hits = h2; break; }
                 }
             }
+            if (hits.count == 0) continue;
+
+            VNCServer *sv = hits.firstObject;
+            BOOL ok = NO;
+            @synchronized (gProbeResults) {
+                NSNumber *pv = gProbeResults[sv.host];
+                if (pv != nil) ok = [pv boolValue];
+            }
+            if (!ok) continue;                 // 只有 TCP 探测通 / 系统 VPN 正在用 才标
+            CGRect wr = it->frame;
+            if (CGRectIsEmpty(wr)) continue;
+            NSDictionary *d = @{
+                @"key": [NSString stringWithFormat:@"%@|%.0f|%.0f", text, wr.origin.x, wr.origin.y],
+                @"x": @(CGRectGetMaxX(wr) + 4),
+                @"y": @(CGRectGetMidY(wr) - 10),
+                @"text": @"✅",
+            };
+            [wanted addObject:d];
         }
         VNCReconcileMarks(wanted);
     } @catch (NSException *e) {}
@@ -880,8 +936,6 @@ static void VNCRefreshMarks(void) {
 // ============================================================================
 static BOOL gOCRRunning = NO;
 
-static NSString *VNCTextOfItem(NSDictionary *d) { return d[@"text"]; }
-
 static UIImage *VNCSnapshotWindow(UIWindow *win) {
     if (!win) return nil;
     CGRect b = win.bounds;
@@ -893,7 +947,7 @@ static UIImage *VNCSnapshotWindow(UIWindow *win) {
     UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:b format:fmt];
     __block BOOL ok = NO;
     UIImage *shot = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        ok = [win drawViewHierarchyInRect:b afterScreenUpdates:NO];
+        ok = [win drawViewHierarchyInRect:b afterScreenUpdates:YES];
     }];
     if (shot && ok) {
         // 检查是否全黑
@@ -932,8 +986,17 @@ static UIImage *VNCSnapshotWindow(UIWindow *win) {
     return shot2;
 }
 
+static NSInteger gOCRZeroStreak = 0;
+
 static void VNCRunOCR(void) {
     if (gOCRRunning) return;
+    // 连续 0 条 → 退避（可能是没权限/没内容，别一直截图）
+    if (gOCRZeroStreak >= 3) {
+        static CFTimeInterval lastTry = 0;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - lastTry < 8.0) return;
+        lastTry = now;
+    }
     gOCRRunning = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         // 选最大的可见 window（可能多个）
@@ -969,6 +1032,7 @@ static void VNCRunOCR(void) {
                                          @"x": @(x), @"y": @(y), @"w": @(w), @"h": @(hh)}];
                     }
                     @synchronized (gOCRItems) { gOCRItems = arr; }
+                    if (arr.count > 0) gOCRZeroStreak = 0; else gOCRZeroStreak++;
                     VNCLog(@"ocr items(%lu): %@", (unsigned long)arr.count,
                            [[arr valueForKey:@"text"] componentsJoinedByString:@" | "]);
                 } else {
@@ -990,7 +1054,7 @@ static void VNCRunOCR(void) {
 //   2) 其余按 delay 排序取前 N（N=40）→ 防止用户滚动时没结果
 static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
     NSMutableArray *targets = [NSMutableArray array];
-    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableSet *seenHost = [NSMutableSet set];
     // 1) 屏幕可见
     @try {
         if (gServers.count) {
@@ -1013,7 +1077,7 @@ static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
                     }
                     if (hit) break;
                 }
-                if (hit) { [targets addObject:sv]; [seen addObject:sv.host]; }
+                if (hit && ![seenHost containsObject:sv.host]) { [targets addObject:sv]; [seenHost addObject:sv.host]; }
             }
         }
     } @catch (NSException *e) {}
@@ -1029,8 +1093,9 @@ static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
     }];
     for (VNCServer *sv in sorted) {
         if (targets.count >= 40) break;
+        if ([seenHost containsObject:sv.host]) continue;
         [targets addObject:sv];
-        [seen addObject:sv.host];
+        [seenHost addObject:sv.host];
     }
     return targets;
 }
@@ -1065,7 +1130,8 @@ static void VNCUpdateBar(void) {
     last = now;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gBarLabel) return;
-        NSInteger total = gServers.count;
+        NSInteger total = gProbeTargets.count;
+        if (total == 0) total = gServers.count;
         NSInteger done = 0, okCount = 0;
         NSMutableArray *okHosts = [NSMutableArray array];
         @synchronized (gProbeResults) {
@@ -1107,9 +1173,14 @@ static void VNCInit(void) {
 
         gServers = [VNCReadServers() mutableCopy] ?: [NSMutableArray array];
         VNCLog(@"servers=%lu", (unsigned long)gServers.count);
-        for (VNCServer *s in gServers) {
-            VNCLog(@"  server: %@:%ld cluster=%@ delay=%.0f vip=%d",
-                   s.host, (long)s.port, s.clusterName, s.delay, (int)s.isVIP);
+        VNCBuildNameIndex();
+        {
+            int n = 0;
+            for (VNCServer *s in gServers) {
+                if (n++ >= 8) break;
+                VNCLog(@"  server: %@:%ld cluster=%@ delay=%.0f vip=%d",
+                       s.host, (long)s.port, s.clusterName, s.delay, (int)s.isVIP);
+            }
         }
 
         // 监听系统 VPN 状态变化（App 连接 IKEv2 时会有）
@@ -1146,6 +1217,8 @@ static void VNCInit(void) {
                 if (fresh.count != gServers.count) {
                     VNCLog(@"server count changed: %lu -> %lu", (unsigned long)gServers.count, (unsigned long)fresh.count);
                     gServers = [fresh mutableCopy] ?: [NSMutableArray array];
+                    gNameIndex = nil;
+                    VNCBuildNameIndex();
                     VNCRunProbes();
                 } else {
                     // 数量不变但 host 可能刚解出来 → 更新
