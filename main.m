@@ -545,6 +545,7 @@ static NSString *gActiveVPNHost = nil;
 static NSMutableArray<VNCServer *> *gServers = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
 static BOOL gProbing = NO;
+static BOOL gProbePending = NO;   // 探测中途有新数据集 → 本轮结束后自动重跑
 static NSArray<VNCServer *> *gProbeTargets = nil;
 
 static void VNCUpdateBar(void);
@@ -567,8 +568,9 @@ static void VNCOnActiveVPNHost(NSString *host) {
 static NSArray<VNCServer *> *VNCSelectProbeTargets(void);
 
 static void VNCRunProbes(void) {
-    if (gProbing) return;
+    if (gProbing) { gProbePending = YES; return; }   // ★ 中途要重跑 → 挂起等本轮结束
     gProbing = YES;
+    gProbePending = NO;
     NSArray *servers = VNCSelectProbeTargets();
     gProbeTargets = servers;
     // 清掉上一轮的结果（服务器/范围可能变了）
@@ -598,6 +600,11 @@ static void VNCRunProbes(void) {
         gProbing = NO;
         VNCUpdateBar();
         VNCLog(@"probe all done");
+        if (gProbePending) {
+            gProbePending = NO;
+            VNCLog(@"probe re-run (data changed)");
+            VNCRunProbes();
+        }
     });
 }
 
@@ -748,6 +755,8 @@ static BOOL VNCHostLooksValid(NSString *host) {
 static UIView *gBar = nil;
 static UILabel *gBarLabel = nil;
 static UIView *gPanelBg = nil;     // 展开的黑色面板
+static UILabel *gPanelLabel = nil; // 面板里的文字
+static UIScrollView *gPanelScroll = nil;
 static BOOL gPanelOpen = NO;
 
 // 点击处理 target（target-action，兼容所有 iOS）
@@ -781,9 +790,40 @@ static NSArray<VNCServer *> *VNCSortedProbeList(void) {
     return arr;
 }
 
+// 面板内容重算（探测结果变化时调用；面板打开着就实时更新）
+static void VNCPanelRefresh(void) {
+    if (!gPanelOpen || !gPanelLabel) return;
+    @try {
+        NSMutableString *sb = [NSMutableString string];
+        NSUInteger okN = 0;
+        NSArray *arr = VNCSortedProbeList();
+        for (VNCServer *sv in arr) {
+            BOOL ok = NO;
+            @synchronized (gProbeResults) { ok = gProbeResults[sv.host].boolValue; }
+            if (ok) okN++;
+            NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
+            NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
+            [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
+             ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
+        }
+        NSString *header = [NSString stringWithFormat:@"可连 %lu / 共 %lu\n\n",
+                            (unsigned long)okN, (unsigned long)arr.count];
+        gPanelLabel.text = [header stringByAppendingString:sb];
+        CGFloat lw = gPanelScroll ? gPanelScroll.bounds.size.width - 20 : 300;
+        CGSize sz = [gPanelLabel sizeThatFits:CGSizeMake(lw, CGFLOAT_MAX)];
+        gPanelLabel.frame = CGRectMake(10, 0, lw, MAX(sz.height, 1));
+        if (gPanelScroll) {
+            gPanelScroll.contentSize = CGSizeMake(gPanelScroll.bounds.size.width,
+                                                  MAX(sz.height + 8, 1));
+        }
+    } @catch (NSException *e) {}
+}
+
 static void VNCPanelClose(void) {
     @try { [gPanelBg removeFromSuperview]; } @catch (NSException *e) {}
     gPanelBg = nil;
+    gPanelLabel = nil;
+    gPanelScroll = nil;
     gPanelOpen = NO;
     VNCLog(@"panel closed");
 }
@@ -809,32 +849,23 @@ static void VNCPanelOpen(UIWindow *win) {
         [close addTarget:gCloseTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
         [gPanelBg addSubview:close];
 
-        // 列表文字
-        NSMutableString *sb = [NSMutableString string];
-        NSUInteger okN = 0;
-        NSArray *arr = VNCSortedProbeList();
-        for (VNCServer *sv in arr) {
-            BOOL ok = NO;
-            @synchronized (gProbeResults) { ok = gProbeResults[sv.host].boolValue; }
-            if (ok) okN++;
-            NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
-            NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
-            [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
-             ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
-        }
-        NSString *header = [NSString stringWithFormat:@"可连 %lu / 共 %lu\n\n",
-                            (unsigned long)okN, (unsigned long)arr.count];
-        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 38, W - 20, ph - 50)];
+        // 列表文字（可滚动）
+        gPanelScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 32, W, ph - 32)];
+        gPanelScroll.backgroundColor = [UIColor clearColor];
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, W - 20, ph - 50)];
         lb.numberOfLines = 0;
         lb.font = [UIFont systemFontOfSize:11];
         lb.textColor = [UIColor whiteColor];
         lb.backgroundColor = [UIColor clearColor];
-        lb.text = [header stringByAppendingString:sb];
         lb.userInteractionEnabled = NO;
-        [gPanelBg addSubview:lb];
+        gPanelLabel = lb;
+        [gPanelScroll addSubview:lb];
+        [gPanelBg addSubview:gPanelScroll];
+
         [win addSubview:gPanelBg];
         gPanelOpen = YES;
-        VNCLog(@"panel opened rows=%lu ok=%lu", (unsigned long)arr.count, (unsigned long)okN);
+        VNCPanelRefresh();
+        VNCLog(@"panel opened");
     } @catch (NSException *e) {
         VNCLog(@"panel ex: %@", e);
     }
@@ -901,6 +932,7 @@ static void VNCUpdateBar(void) {
             : [NSString stringWithFormat:@"探测完成 可连 %ld/%ld  ▾点我展开",
                (long)okCount, (long)total];
         gBarLabel.text = txt;
+        VNCPanelRefresh();
     });
 }
 
