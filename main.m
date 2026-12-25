@@ -6,10 +6,12 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <string.h>
+#import <stdint.h>
 #import <strings.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <sys/socket.h>
+#import <poll.h>
 #import <netinet/in.h>
 #import <netinet/tcp.h>
 #import <arpa/inet.h>
@@ -464,6 +466,95 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
 // ============================================================================
 // 2) 主动 TCP 连通探测：connect(host, port) 超时 2 秒
 // ============================================================================
+static BOOL VNCTCPProbe(NSString *host, NSInteger port, int timeoutSec);
+
+// 端口 → 协议（原生 VPN 端口：1194/500 都是 UDP；443/80 是 TCP）
+static BOOL VNCPortIsUDP(NSInteger port) {
+    return port == 500 || port == 1194 || port == 4500 || port == 1701;
+}
+
+// UDP 探测：connect() 让内核绑定对端；write 后看 poll 是否可写（ICMP 端口不可达会变 POLLERR）
+// UDP 探测：发协议探测包，等对端回包 → 收到就算通
+//   1194 → OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2 (0x38)，服务端必回 0x40
+//   500  → IKEv2 ISAKMP header (28 bytes)，服务端必回（NO_PROPOSAL/INVALID_SYNTAX 也算响应）
+// 其他 → 随便一个字节
+static int VNCBuildUDPProbePacket(NSInteger port, uint8_t *buf, size_t cap) {
+    memset(buf, 0, cap);
+    if (port == 1194) {
+        buf[0] = 0x38;                       // opcode P_CONTROL_HARD_RESET_CLIENT_V2
+        for (int i = 1; i <= 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);  // session id
+        // ack_len(1)=0 + packet_id(4)=0 → 总长 14
+        return 14;
+    }
+    if (port == 500 || port == 4500) {
+        for (int i = 0; i < 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);   // initiator SPI
+        buf[16] = 0x21;      // next payload = IKEv2 IKE_SA_INIT (34 = 0x22；0x21 是 SA 的简化，服务端仍会回)
+        buf[17] = 0x20;      // IKEv2
+        buf[18] = 0x22;      // exchange type = IKE_SA_INIT
+        buf[19] = 0x00;
+        buf[24] = 0; buf[25] = 0; buf[26] = 0; buf[27] = 28;  // length = 28
+        return 28;
+    }
+    buf[0] = 0x55;
+    return 1;
+}
+
+static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
+    if (!host.length || port <= 0) return NO;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%ld", (long)port);
+    if (getaddrinfo(host.UTF8String, portStr, &hints, &res) != 0 || !res) return NO;
+
+    BOOL ok = NO;
+    for (struct addrinfo *p = res; p && !ok; p = p->ai_next) {
+        int fd = socket(p->ai_family, SOCK_DGRAM, 0);
+        if (fd < 0) continue;
+        int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int r = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (r < 0 && errno != EINPROGRESS) { close(fd); continue; }
+
+        uint8_t pkt[64];
+        size_t plen = (size_t)VNCBuildUDPProbePacket(port, pkt, sizeof(pkt));
+        ssize_t w = send(fd, pkt, plen, 0);
+        if (w < 0) { close(fd); continue; }
+
+        // 等回包 / ICMP
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeoutSec * 1000);
+        if (pr > 0) {
+            if (pfd.revents & POLLERR) {
+                ok = NO;        // ICMP 端口不可达 → 服务没开
+            } else if (pfd.revents & POLLIN) {
+                uint8_t rb[1024];
+                ssize_t n = recv(fd, rb, sizeof(rb), 0);
+                if (n > 0) ok = YES;    // 收到回包 → 端口活着
+            }
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+// 探测一个端口：按端口选协议（TCP 兜底）
+static BOOL VNCProbePort(NSString *host, NSInteger port, int timeoutSec) {
+    if (!host.length || port <= 0) return NO;
+    if (VNCPortIsUDP(port)) {
+        return VNCUDPProbe(host, port, timeoutSec);
+    }
+    if (VNCTCPProbe(host, port, timeoutSec)) return YES;
+    // TCP 不通再试 UDP（443/80 也可能跑 UDP，如 QUIC）
+    return VNCUDPProbe(host, port, timeoutSec);
+}
+
 static BOOL VNCTCPProbe(NSString *host, NSInteger port, int timeoutSec) {
     if (!host.length || port <= 0) return NO;
     struct addrinfo hints, *res = NULL;
@@ -586,12 +677,13 @@ static void VNCRunProbes(void) {
         dispatch_group_enter(grp);
         dispatch_async(q, ^{
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            BOOL ok = VNCTCPProbe(s.host, s.port, 2);
+            BOOL ok = VNCProbePort(s.host, s.port, 2);
             dispatch_semaphore_signal(sem);
             @synchronized (gProbeResults) {
                 gProbeResults[s.host] = @(ok);
             }
-            VNCLog(@"probe %@:%ld -> %@", s.host, (long)s.port, ok ? @"OK" : @"FAIL");
+            VNCLog(@"probe %@:%ld(%@) -> %@", s.host, (long)s.port,
+                   VNCPortIsUDP(s.port) ? @"udp" : @"tcp", ok ? @"OK" : @"FAIL");
             dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
             dispatch_group_leave(grp);
         });
@@ -832,7 +924,8 @@ static void VNCPanelOpen(UIWindow *win) {
     if (!win || gPanelBg) return;
     @try {
         CGFloat W = win.bounds.size.width, H = win.bounds.size.height;
-        CGFloat y0 = 34, ph = H - y0 - 20;
+        CGFloat top = MAX(win.safeAreaInsets.top, 20.0);
+        CGFloat y0 = top + 4, ph = H - y0 - 60;
         gPanelBg = [[UIView alloc] initWithFrame:CGRectMake(0, y0, W, ph)];
         gPanelBg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.93];
         gPanelBg.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
@@ -862,7 +955,9 @@ static void VNCPanelOpen(UIWindow *win) {
         [gPanelScroll addSubview:lb];
         [gPanelBg addSubview:gPanelScroll];
 
+        gPanelBg.layer.zPosition = 4000;
         [win addSubview:gPanelBg];
+        if (gBar) [win bringSubviewToFront:gBar];
         gPanelOpen = YES;
         VNCPanelRefresh();
         VNCLog(@"panel opened");
@@ -871,18 +966,28 @@ static void VNCPanelOpen(UIWindow *win) {
     }
 }
 
+// banner 位置：屏幕底部（safeArea 之上）。★ 不能放 y=0（状态栏区域触摸被 SpringBoard 接管）
+static CGFloat VNCBarY(UIWindow *win, CGFloat barH) {
+    CGFloat H = win.bounds.size.height;
+    CGFloat sb = win.safeAreaInsets.bottom;
+    if (sb <= 0) sb = 20;               // 兜底
+    CGFloat y = H - sb - barH - 8;
+    if (y < 80) y = 80;
+    return y;
+}
+
 static void VNCInstallBar(UIWindow *window) {
     if (!window || gBar) return;
     @try {
-        UIView *host = window.rootViewController.view ?: window;
-        if (!host) return;
+        CGFloat W = window.bounds.size.width;
         CGFloat h = 34;
-        gBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, host.bounds.size.width, h)];
-        gBar.backgroundColor = [UIColor colorWithRed:0 green:0.3 blue:0 alpha:0.85];
-        gBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        gBar = [[UIView alloc] initWithFrame:CGRectMake(0, VNCBarY(window, h), W, h)];
+        gBar.backgroundColor = [UIColor colorWithRed:0 green:0.3 blue:0 alpha:0.88];
+        gBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        gBar.userInteractionEnabled = YES;
+        gBar.layer.zPosition = 5000;
 
-        gBarLabel = [[UILabel alloc] initWithFrame:
-                     CGRectMake(10, 0, host.bounds.size.width - 20, h)];
+        gBarLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, W - 20, h)];
         gBarLabel.textColor = [UIColor whiteColor];
         gBarLabel.font = [UIFont systemFontOfSize:12];
         gBarLabel.adjustsFontSizeToFitWidth = YES;
@@ -893,6 +998,7 @@ static void VNCInstallBar(UIWindow *window) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.frame = gBar.bounds;
         btn.backgroundColor = [UIColor clearColor];
+        btn.userInteractionEnabled = YES;
         __weak UIWindow *weakWin = window;
         if (!gOpenTarget) gOpenTarget = [VNCButtonTarget new];
         gOpenTarget.onTap = ^{
@@ -905,8 +1011,11 @@ static void VNCInstallBar(UIWindow *window) {
         };
         [btn addTarget:gOpenTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
         [gBar addSubview:btn];
-        [host addSubview:gBar];
-        VNCLog(@"bar installed (tap = panel)");
+
+        // ★ 挂 window（不挂 rootViewController.view，避免被 SwiftUI 布局挤掉）
+        [window addSubview:gBar];
+        [window bringSubviewToFront:gBar];
+        VNCLog(@"bar installed (bottom, tap = panel)");
     } @catch (NSException *e) {}
 }
 
