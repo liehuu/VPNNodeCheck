@@ -652,6 +652,10 @@ static NSMutableDictionary<NSString *, NSNumber *> *gProbeResults = nil;
 static BOOL gProbing = NO;
 static BOOL gProbePending = NO;   // 探测中途有新数据集 → 本轮结束后自动重跑
 static NSArray<VNCServer *> *gProbeTargets = nil;
+static NSArray<VNCServer *> *gProbeAll = nil;    // 全量候选（按 delay 排序）
+static NSUInteger gProbeCursor = 0;              // 已经发起到哪儿了
+static NSUInteger gProbeBatch = 100;             // 每批条数
+static BOOL gBatchProbing = NO;                  // 本批在跑
 
 static void VNCUpdateBar(void);
 
@@ -669,8 +673,6 @@ static void VNCOnActiveVPNHost(NSString *host) {
         dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
     } @catch (NSException *e) {}
 }
-
-static NSArray<VNCServer *> *VNCSelectProbeTargets(void);
 
 // 网络基准诊断：UDP 出站对不对（8.8.8.8:53 发 DNS query 必回）/ TCP 出站对不对
 //   如果基准也 FAIL → 网络/UDP 被限制，探测结论不可信
@@ -738,21 +740,52 @@ static void VNCNetBaseline(void) {
     } @catch (NSException *e) {}
 }
 
+// 全量候选池（delay 升序，host 去重，只要 port>0）
+static NSArray<VNCServer *> *VNCBuildProbePool(void) {
+    NSMutableArray *pool = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSArray *sorted = [gServers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
+        double da = a.delay > 0 ? a.delay : 1e9;
+        double db = b.delay > 0 ? b.delay : 1e9;
+        return da < db ? NSOrderedAscending : (da > db ? NSOrderedDescending : NSOrderedSame);
+    }];
+    for (VNCServer *sv in sorted) {
+        if (!sv.host.length || sv.port <= 0) continue;
+        if ([seen containsObject:sv.host]) continue;
+        [pool addObject:sv];
+        [seen addObject:sv.host];
+    }
+    return pool;
+}
+
 static void VNCRunProbes(void) {
-    if (gProbing) { gProbePending = YES; return; }   // ★ 中途要重跑 → 挂起等本轮结束
-    gProbing = YES;
-    gProbePending = NO;
-    NSArray *servers = VNCSelectProbeTargets();
-    gProbeTargets = servers;
-    // 清掉上一轮的结果（服务器/范围可能变了）
-    @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
-    NSArray *sorted = servers;
-    if (sorted.count == 0) { gProbing = NO; return; }
-    // ★ 并发上限 8：太多会拖慢/触发限流，太少太慢
+    if (gBatchProbing) return;              // 本批还没跑完
+    if (!gProbeAll) {
+        gProbeAll = VNCBuildProbePool();
+        gProbeCursor = 0;
+    }
+    if (gProbeCursor >= gProbeAll.count) {
+        VNCLog(@"no more to probe (%lu/%lu)", (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
+        VNCUpdateBar();
+        VNCPanelRefresh();
+        return;
+    }
+    NSUInteger from = gProbeCursor;
+    NSUInteger to = MIN(from + gProbeBatch, gProbeAll.count);
+    NSArray *batch = [gProbeAll subarrayWithRange:NSMakeRange(from, to - from)];
+    gProbeCursor = to;
+    gBatchProbing = YES;
+    {
+        NSMutableArray *acc = gProbeTargets ? [gProbeTargets mutableCopy] : [NSMutableArray array];
+        [acc addObjectsFromArray:batch];
+        gProbeTargets = acc;
+    }
+    VNCLog(@"batch %lu..%lu / %lu", (unsigned long)from, (unsigned long)to, (unsigned long)gProbeAll.count);
+
     dispatch_semaphore_t sem = dispatch_semaphore_create(24);
     dispatch_group_t grp = dispatch_group_create();
     dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-    for (VNCServer *s in sorted) {
+    for (VNCServer *s in batch) {
         if (!s.host.length || s.port <= 0) continue;
         dispatch_group_enter(grp);
         dispatch_async(q, ^{
@@ -775,7 +808,7 @@ static void VNCRunProbes(void) {
         });
     }
     dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-        gProbing = NO;
+        gBatchProbing = NO;
         VNCUpdateBar();
         {
             NSInteger okN = 0, tot = 0;
@@ -783,15 +816,19 @@ static void VNCRunProbes(void) {
                 tot = (NSInteger)gProbeResults.count;
                 for (NSString *h in gProbeResults.allKeys) if (gProbeResults[h].boolValue) okN++;
             }
-            VNCLog(@"probe all done (ok=%ld/%ld)", (long)okN, (long)tot);
+            VNCLog(@"batch done (ok=%ld/%ld, tested=%lu/%lu)",
+                   (long)okN, (long)tot, (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
         }
-        if (gProbePending) {
+        VNCPanelRefresh();
+        if (gProbePending) {          // 数据变了 → 全部重来
             gProbePending = NO;
-            VNCLog(@"probe re-run (data changed)");
+            gProbeAll = nil; gProbeCursor = 0; gProbeTargets = nil;
+            @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
             VNCRunProbes();
         }
     });
 }
+
 
 // ============================================================================
 // 本地化名解析：UI 显示的是中文城市名（如「US - 凤凰城」），
@@ -839,31 +876,7 @@ static NSDictionary *VNCLoadLocTable(void) {
 
 // 名称索引：归一化名字 -> 服务器数组（唯一才用）
 // 探测范围：1321 条全测太慢 → 按 delay 排序取前 40（delay 小的先测）
-static NSArray<VNCServer *> *VNCSelectProbeTargets(void) {
-    NSMutableArray *targets = [NSMutableArray array];
-    NSMutableSet *seenHost = [NSMutableSet set];
-    NSArray *sorted = [gServers sortedArrayUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
-        if (a.delay < 0 && b.delay < 0) return NSOrderedSame;
-        if (a.delay < 0) return NSOrderedDescending;
-        if (b.delay < 0) return NSOrderedAscending;
-        if (a.delay < b.delay) return NSOrderedAscending;
-        if (a.delay > b.delay) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    for (VNCServer *sv in sorted) {
-        if (!sv.host.length || sv.port <= 0) continue;
-        if ([seenHost containsObject:sv.host]) continue;
-        [targets addObject:sv];
-        [seenHost addObject:sv.host];
-    }
-    // 一条有 port 的都没有 → 把有 port 的都测（host 可能还是乱码）
-    if (targets.count == 0) {
-        for (VNCServer *sv in sorted) {
-            if (sv.port > 0) [targets addObject:sv];
-        }
-    }
-    return targets;
-}
+
 
 // 展示名：US-LosAngeles-14 → "US 洛杉矶 14"
 static NSString *VNCDisplayNameFor(VNCServer *sv) {
@@ -914,7 +927,16 @@ static BOOL VNCReloadServers(BOOL quiet) {
         VNCLog(@"reload: %lu servers, validHost=%ld withPort=%ld",
                (unsigned long)gServers.count, (long)vh, (long)vp);
     }
-    VNCRunProbes();
+    // 数据变了 → 分批状态清零，从第一批重新开始
+    if (gBatchProbing) {
+        gProbePending = YES;     // 本批结束后 notify 块里会重置并重跑
+    } else {
+        gProbeAll = nil;
+        gProbeCursor = 0;
+        gProbeTargets = nil;
+        @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
+        VNCRunProbes();
+    }
     return YES;
 }
 
@@ -953,6 +975,8 @@ static BOOL gPanelOpen = NO;
 @end
 static VNCButtonTarget *gCloseTarget = nil;
 static VNCButtonTarget *gOpenTarget = nil;
+static VNCButtonTarget *gNextTarget = nil;
+static UIButton *gNextBtn = nil;
 
 // 把 gProbeTargets（或 gServers）排成「可连在前，其次 delay 小」的列表
 static NSArray<VNCServer *> *VNCSortedProbeList(void) {
@@ -977,33 +1001,37 @@ static NSArray<VNCServer *> *VNCSortedProbeList(void) {
 // 面板内容重算（探测结果变化时调用；面板打开着就实时更新）
 static void VNCPanelRefresh(void) {
     if (!gPanelOpen || !gPanelLabel) return;
-    // ★ 682 条全量时每 0.3 秒重建 682 行文字会卡 → 节流 0.8s
     static CFTimeInterval lastPR = 0;
     CFTimeInterval nowPR = CACurrentMediaTime();
     if (nowPR - lastPR < 0.8) return;
     lastPR = nowPR;
     @try {
         NSMutableString *sb = [NSMutableString string];
-        NSUInteger okN = 0;
+        NSUInteger okN = 0, testedN = 0, shown = 0;
         NSArray *arr = VNCSortedProbeList();
-        NSUInteger shown = 0;
         for (VNCServer *sv in arr) {
-            BOOL ok = NO;
-            @synchronized (gProbeResults) { ok = gProbeResults[sv.host].boolValue; }
+            BOOL ok = NO; BOOL has = NO;
+            @synchronized (gProbeResults) {
+                NSNumber *v = gProbeResults[sv.host];
+                has = (v != nil); ok = has ? v.boolValue : NO;
+            }
+            if (!has) continue;          // 没测过的先不显示
+            testedN++;
             if (ok) okN++;
-            if (shown >= 300) continue;      // 最多渲染 300 行，防卡
+            if (shown >= 300) continue;
             NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
             NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
             [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
              ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
             shown++;
         }
-        if (arr.count > shown) {
-            [sb appendFormat:@"... 还有 %lu 条未显示\n",
-             (unsigned long)(arr.count - shown)];
+        if (testedN > shown) {
+            [sb appendFormat:@"... 还有 %lu 条未显示\n", (unsigned long)(testedN - shown)];
         }
-        NSString *header = [NSString stringWithFormat:@"可连 %lu / 共 %lu\n\n",
-                            (unsigned long)okN, (unsigned long)arr.count];
+        NSUInteger totalN = gProbeAll ? gProbeAll.count : arr.count;
+        NSString *header = [NSString stringWithFormat:
+            @"可连 %lu / 已测 %lu（共 %lu）\n\n",
+            (unsigned long)okN, (unsigned long)testedN, (unsigned long)totalN];
         gPanelLabel.text = [header stringByAppendingString:sb];
         CGFloat lw = gPanelScroll ? gPanelScroll.bounds.size.width - 20 : 300;
         CGSize sz = [gPanelLabel sizeThatFits:CGSizeMake(lw, CGFLOAT_MAX)];
@@ -1012,14 +1040,32 @@ static void VNCPanelRefresh(void) {
             gPanelScroll.contentSize = CGSizeMake(gPanelScroll.bounds.size.width,
                                                   MAX(sz.height + 8, 1));
         }
+        if (gNextBtn) {
+            NSUInteger left = (gProbeAll && gProbeCursor < gProbeAll.count)
+                ? (gProbeAll.count - gProbeCursor) : 0;
+            if (gBatchProbing) {
+                [gNextBtn setTitle:@"探测中…" forState:UIControlStateNormal];
+                gNextBtn.enabled = NO;
+            } else if (left > 0) {
+                [gNextBtn setTitle:[NSString stringWithFormat:@"再测 100 条（剩 %lu）▾", (unsigned long)left]
+                          forState:UIControlStateNormal];
+                gNextBtn.enabled = YES;
+            } else {
+                [gNextBtn setTitle:@"已全部测完" forState:UIControlStateNormal];
+                gNextBtn.enabled = NO;
+            }
+        }
     } @catch (NSException *e) {}
 }
+
+
 
 static void VNCPanelClose(void) {
     @try { [gPanelBg removeFromSuperview]; } @catch (NSException *e) {}
     gPanelBg = nil;
     gPanelLabel = nil;
     gPanelScroll = nil;
+    gNextBtn = nil;
     gPanelOpen = NO;
     VNCLog(@"panel closed");
 }
@@ -1046,8 +1092,8 @@ static void VNCPanelOpen(UIWindow *win) {
         [close addTarget:gCloseTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
         [gPanelBg addSubview:close];
 
-        // 列表文字（可滚动）
-        gPanelScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 32, W, ph - 32)];
+        // 列表文字（可滚动；底部留 36 给「再测」按钮）
+        gPanelScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 32, W, ph - 32 - 36)];
         gPanelScroll.backgroundColor = [UIColor clearColor];
         UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, W - 20, ph - 50)];
         lb.numberOfLines = 0;
@@ -1058,6 +1104,23 @@ static void VNCPanelOpen(UIWindow *win) {
         gPanelLabel = lb;
         [gPanelScroll addSubview:lb];
         [gPanelBg addSubview:gPanelScroll];
+
+        // 底部：再测 100 条
+        gNextBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        gNextBtn.frame = CGRectMake(0, ph - 36, W, 36);
+        gNextBtn.backgroundColor = [UIColor colorWithRed:0.0 green:0.4 blue:0.12 alpha:1];
+        [gNextBtn setTitle:@"再测 100 条 ▾" forState:UIControlStateNormal];
+        [gNextBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        gNextBtn.titleLabel.font = [UIFont systemFontOfSize:13];
+        if (!gNextTarget) gNextTarget = [VNCButtonTarget new];
+        gNextTarget.onTap = ^{
+            VNCLog(@"next batch tapped (cursor=%lu/%lu)",
+                   (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
+            if (gBatchProbing) return;
+            VNCRunProbes();
+        };
+        [gNextBtn addTarget:gNextTarget action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+        [gPanelBg addSubview:gNextBtn];
 
         gPanelBg.layer.zPosition = 4000;
         [win addSubview:gPanelBg];
@@ -1130,20 +1193,25 @@ static void VNCUpdateBar(void) {
     last = now;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gBarLabel) return;
-        NSInteger total = gProbeTargets.count;
-        if (total == 0) total = gServers.count;
         NSInteger done = 0, okCount = 0;
         @synchronized (gProbeResults) {
+            done = (NSInteger)gProbeResults.count;
             for (NSString *h in gProbeResults.allKeys) {
-                done++;
                 if (gProbeResults[h].boolValue) okCount++;
             }
         }
-        NSString *txt = (done < total)
-            ? [NSString stringWithFormat:@"探测中 %ld/%ld 可连 %ld  ▾点我展开",
-               (long)done, (long)total, (long)okCount]
-            : [NSString stringWithFormat:@"探测完成 可连 %ld/%ld  ▾点我展开",
-               (long)okCount, (long)total];
+        NSInteger total = (NSInteger)gProbeAll.count;
+        NSString *txt;
+        if (gBatchProbing) {
+            txt = [NSString stringWithFormat:@"探测中 已测 %ld/%ld 可连 %ld ▾",
+                   (long)done, (long)total, (long)okCount];
+        } else if (gProbeAll && gProbeCursor < gProbeAll.count) {
+            txt = [NSString stringWithFormat:@"已测 %ld/%ld 可连 %ld 点面板继续 ▾",
+                   (long)done, (long)total, (long)okCount];
+        } else {
+            txt = [NSString stringWithFormat:@"全部测完 可连 %ld/%ld  ▾点我展开",
+                   (long)okCount, (long)total];
+        }
         gBarLabel.text = txt;
         VNCPanelRefresh();
     });
