@@ -536,7 +536,7 @@ static int VNCBuildIKEv2SAInit(uint8_t *buf, size_t cap) {
     // transform: ENCR AES-CBC(12) keylen=256
     buf[off + 0] = 0x00;  // last transform (this is last)
     buf[off + 1] = 0x00;
-    VNCPut16(buf + off + 2, 8 + 4 + 4);   // transform length = 16
+    VNCPut16(buf + off + 2, 12);           // ★ transform length：头4+type2+id2+attr4 = 12（之前写16，实际只有12字节）
     buf[off + 4] = 0x01;  // type = ENCR
     buf[off + 5] = 0x00;
     VNCPut16(buf + off + 6, 12);          // transform id = AES-CBC (12)
@@ -569,16 +569,43 @@ static int VNCBuildIKEv2SAInit(uint8_t *buf, size_t cap) {
 }
 
 // 合法 OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2
-//   0x38 | session_id(8) | ack_len(1)=0 | packet_id(4)=0 | tls_payload_len(1)=0
+//   0x38 | session_id(8) | ack_len(1)=0 | packet_id(4)=0 | tls_payload_len(1) | tls_payload(TLS ClientHello)
 static int VNCBuildOpenVPNReset(uint8_t *buf, size_t cap) {
-    if (cap < 16) return 0;
-    memset(buf, 0, 16);
+    if (cap < 128) return 0;
+    memset(buf, 0, 128);
+    // OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2 包格式：
+    //   opcode(1)=0x38 | session_id(8) | ack_len(1)=0 | packet_id(4)=0
+    //   | tls_payload_len(1) | tls_payload(N)
     buf[0] = 0x38;
     for (int i = 1; i <= 8; i++) buf[i] = (uint8_t)(arc4random() & 0xff);
-    buf[9] = 0;                        // ack_len = 0
+    buf[9] = 0;                          // ack_len = 0
     buf[10] = 0; buf[11] = 0; buf[12] = 0; buf[13] = 0;   // packet_id = 0
-    buf[14] = 0;                       // tls_payload_len = 0
-    return 15;
+
+    // 最小 TLS ClientHello（带 SNI 也可以省略）→ 让服务端有东西可回
+    uint8_t hello[64];
+    int hl = 0;
+    hello[hl++] = 0x16; hello[hl++] = 0x03; hello[hl++] = 0x01;   // TLS record handshake
+    hello[hl++] = 0x00; hello[hl++] = 0x00;                       // record len（稍后填）
+    hello[hl++] = 0x01; hello[hl++] = 0x00; hello[hl++] = 0x00; hello[hl++] = 0x00;  // ClientHello（len 稍后）
+    hello[hl++] = 0x03; hello[hl++] = 0x03;                       // TLS 1.2
+    int rand_off = hl;
+    for (int i = 0; i < 32; i++) hello[hl++] = (uint8_t)(arc4random() & 0xff);
+    hello[hl++] = 0x00;                  // session id len
+    hello[hl++] = 0x00; hello[hl++] = 0x02;   // cipher suites len 2
+    hello[hl++] = 0x00; hello[hl++] = 0x2f;   // TLS_RSA_WITH_AES_128_CBC_SHA
+    hello[hl++] = 0x01; hello[hl++] = 0x00;   // compression methods: null
+    hello[hl++] = 0x00; hello[hl++] = 0x00;   // extensions len 0
+    // 填 ClientHello 长度（从 hello[5] 起 3 字节）
+    int ch_len = hl - 9;
+    hello[6] = (uint8_t)(ch_len >> 16); hello[7] = (uint8_t)(ch_len >> 8); hello[8] = (uint8_t)ch_len;
+    // 填 record 长度（从 hello[3] 起 2 字节）
+    int rec_len = hl - 5;
+    hello[3] = (uint8_t)(rec_len >> 8); hello[4] = (uint8_t)rec_len;
+    (void)rand_off;
+
+    buf[14] = (uint8_t)hl;               // tls_payload_len
+    memcpy(buf + 15, hello, hl);
+    return 15 + hl;
 }
 
 // 探测包：500/4500 → IKEv2 SA_INIT；1194 → OpenVPN reset；其他 → 1 字节
