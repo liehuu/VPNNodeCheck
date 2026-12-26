@@ -118,6 +118,7 @@ static NSString *VNCInitLogPath(void) {
 @interface VNCServer : NSObject
 @property (nonatomic, copy) NSString *host;
 @property (nonatomic, assign) NSInteger port;
+@property (nonatomic, copy) NSArray<NSNumber *> *allPorts;   // ZPORTS 全部端口（可能多个）
 @property (nonatomic, copy) NSString *clusterName;
 @property (nonatomic, assign) double delay;
 @property (nonatomic, assign) BOOL isVIP;
@@ -446,13 +447,17 @@ static NSArray<VNCServer *> *VNCReadServers(void) {
                                 }
                             }
                             if (arr.count > 0) {
-                                id first = arr.firstObject;
-                                if ([first isKindOfClass:[NSNumber class]]) {
-                                    VNCServer *sv = byPK[@(fk)];
-                                    if (sv) sv.port = [first integerValue];
-                                } else if ([first isKindOfClass:[NSString class]]) {
-                                    VNCServer *sv = byPK[@(fk)];
-                                    if (sv) sv.port = [first integerValue];
+                                NSMutableArray<NSNumber *> *ps = [NSMutableArray array];
+                                for (id pv in arr) {
+                                    NSInteger pi = 0;
+                                    if ([pv isKindOfClass:[NSNumber class]]) pi = [pv integerValue];
+                                    else if ([pv isKindOfClass:[NSString class]]) pi = [pv integerValue];
+                                    if (pi > 0) [ps addObject:@(pi)];
+                                }
+                                VNCServer *sv = byPK[@(fk)];
+                                if (sv && ps.count > 0) {
+                                    sv.allPorts = ps;
+                                    sv.port = [ps.firstObject integerValue];
                                 }
                             }
                         }
@@ -551,7 +556,9 @@ static int VNCBuildIKEv2SAInit(uint8_t *buf, size_t cap) {
     buf[off + 0] = 0x28;  // next payload = Nonce (40)
     buf[off + 1] = 0x00;
     VNCPut16(buf + off + 2, 4 + 4 + 128);
-    VNCPut16(buf + off + 4, 14);          // DH group = MODP_2048 (14)
+    // ★ 用一个「老到几乎所有服务器都不支持」的 group（3=1536-bit MODP，或 1=768）
+    //   IKEv2 规范：服务端若不支持该 group，必须回 INVALID_KE_PAYLOAD（比沉默好）
+    VNCPut16(buf + off + 4, 1);           // DH group = 1 (MODP_768, 已废弃 → 多数服务端不支持)
     VNCPut16(buf + off + 6, 0);
     for (int i = 0; i < 128; i++) buf[off + 8 + i] = (uint8_t)(arc4random() & 0xff);
     off += 4 + 4 + 128;
@@ -782,7 +789,8 @@ static BOOL gProbePending = NO;   // 探测中途有新数据集 → 本轮结�
 static NSArray<VNCServer *> *gProbeTargets = nil;
 static NSArray<VNCServer *> *gProbeAll = nil;    // 全量候选（按 delay 排序）
 static NSUInteger gProbeCursor = 0;              // 已经发起到哪儿了
-static NSUInteger gProbeBatch = 100;             // 每批条数
+static NSUInteger gProbeBatch = 100;             // 每批条数（第 1 批 100，之后 200）
+static NSUInteger gBatchCount = 0;               // 已发起的批次数
 static BOOL gBatchProbing = NO;                  // 本批在跑
 
 static void VNCUpdateBar(void);
@@ -894,6 +902,7 @@ static void VNCRunProbes(void) {
     if (!gProbeAll) {
         gProbeAll = VNCBuildProbePool();
         gProbeCursor = 0;
+        gBatchCount = 0;
     }
     if (gProbeCursor >= gProbeAll.count) {
         VNCLog(@"no more to probe (%lu/%lu)", (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
@@ -902,7 +911,9 @@ static void VNCRunProbes(void) {
         return;
     }
     NSUInteger from = gProbeCursor;
-    NSUInteger to = MIN(from + gProbeBatch, gProbeAll.count);
+    NSUInteger thisBatch = (gBatchCount == 0) ? 100 : 200;   // ★ 第一次 100，之后每次 200
+    NSUInteger to = MIN(from + thisBatch, gProbeAll.count);
+    gBatchCount++;
     NSArray *batch = [gProbeAll subarrayWithRange:NSMakeRange(from, to - from)];
     gProbeCursor = to;
     gBatchProbing = YES;
@@ -921,12 +932,17 @@ static void VNCRunProbes(void) {
         dispatch_group_enter(grp);
         dispatch_async(q, ^{
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            gLastUDPWasICMP = NO;
-            BOOL ok = VNCProbePort(s.host, s.port, 1.5);
-            BOOL icmp = gLastUDPWasICMP;
+            BOOL ok = NO, icmp = NO;
+            NSArray<NSNumber *> *ps = s.allPorts.count ? s.allPorts : @[@(s.port)];
+            for (NSNumber *pn in ps) {
+                gLastUDPWasICMP = NO;
+                BOOL r = VNCProbePort(s.host, pn.integerValue, 1.5);
+                if (r) { ok = YES; break; }
+                if (gLastUDPWasICMP) icmp = YES;
+            }
             dispatch_semaphore_signal(sem);
             @synchronized (gProbeResults) {
-                // 0=未知(无回包也没 ICMP) 1=OK 2=ICMP 不可达
+                // 0=未知 1=OK 2=ICMP 不可达
                 gProbeResults[s.host] = ok ? @1 : (icmp ? @2 : @0);
             }
             {
@@ -1191,7 +1207,9 @@ static void VNCPanelRefresh(void) {
                 [gNextBtn setTitle:@"探测中…" forState:UIControlStateNormal];
                 gNextBtn.enabled = NO;
             } else if (left > 0) {
-                [gNextBtn setTitle:[NSString stringWithFormat:@"再测 100 条（剩 %lu）▾", (unsigned long)left]
+                NSUInteger nb = (gBatchCount == 0) ? 100 : 200;
+                [gNextBtn setTitle:[NSString stringWithFormat:@"再测 %lu 条（剩 %lu）▾",
+                                     (unsigned long)nb, (unsigned long)left]
                           forState:UIControlStateNormal];
                 gNextBtn.enabled = YES;
             } else {
@@ -1254,7 +1272,7 @@ static void VNCPanelOpen(UIWindow *win) {
         gNextBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         gNextBtn.frame = CGRectMake(0, ph - 56, W, 36);
         gNextBtn.backgroundColor = [UIColor colorWithRed:0.0 green:0.4 blue:0.12 alpha:1];
-        [gNextBtn setTitle:@"再测 100 条 ▾" forState:UIControlStateNormal];
+        [gNextBtn setTitle:@"再测 100 条 ▾" forState:UIControlStateNormal];   // 首次 100，之后 200（refresh 里更新）
         [gNextBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         gNextBtn.titleLabel.font = [UIFont systemFontOfSize:13];
         if (!gNextTarget) gNextTarget = [VNCButtonTarget new];
