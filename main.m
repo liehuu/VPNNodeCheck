@@ -621,6 +621,7 @@ static int VNCBuildUDPProbePacket(NSInteger port, uint8_t *buf, size_t cap) {
     return 1;
 }
 
+static __thread BOOL gLastUDPWasICMP = NO;   // 线程局部：本次 UDP 探测是否收到 ICMP 不可达
 static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
     if (!host.length || port <= 0) return NO;
     struct addrinfo hints, *res = NULL;
@@ -664,6 +665,7 @@ static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
             if (pr > 0) {
                 if (pfd.revents & POLLERR) {
                     ok = NO;        // ICMP 端口不可达 → 服务没开
+                    gLastUDPWasICMP = YES;
                     static int eN = 0; if (eN < 3) { eN++; VNCLog(@"udp dbg %@:%ld POLLERR", host, (long)port); }
                     break;          // 明确不可达 → 不用再试
                 } else if (pfd.revents & POLLIN) {
@@ -797,7 +799,7 @@ static void VNCOnActiveVPNHost(NSString *host) {
         // 在结果表里标 ok（若该 host 在列表里）
         @synchronized (gProbeResults) {
             if (!gProbeResults) gProbeResults = [NSMutableDictionary dictionary];
-            gProbeResults[host] = @YES;
+            gProbeResults[host] = @1;
         }
         dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
     } @catch (NSException *e) {}
@@ -919,17 +921,21 @@ static void VNCRunProbes(void) {
         dispatch_group_enter(grp);
         dispatch_async(q, ^{
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            gLastUDPWasICMP = NO;
             BOOL ok = VNCProbePort(s.host, s.port, 1.5);
+            BOOL icmp = gLastUDPWasICMP;
             dispatch_semaphore_signal(sem);
             @synchronized (gProbeResults) {
-                gProbeResults[s.host] = @(ok);
+                // 0=未知(无回包也没 ICMP) 1=OK 2=ICMP 不可达
+                gProbeResults[s.host] = ok ? @1 : (icmp ? @2 : @0);
             }
             {
                 static int pN = 0;
                 int n = __sync_fetch_and_add(&pN, 1);
                 if (n < 12 || (n % 50) == 0) {
                     VNCLog(@"probe %@:%ld(%@) -> %@", s.host, (long)s.port,
-                           VNCPortIsUDP(s.port) ? @"udp" : @"tcp", ok ? @"OK" : @"FAIL");
+                           VNCPortIsUDP(s.port) ? @"udp" : @"tcp",
+                           ok ? @"OK" : (icmp ? @"ICMP-unreach" : @"no-reply"));
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{ VNCUpdateBar(); });
@@ -940,13 +946,18 @@ static void VNCRunProbes(void) {
         gBatchProbing = NO;
         VNCUpdateBar();
         {
-            NSInteger okN = 0, tot = 0;
+            NSInteger okN = 0, icmpN = 0, unkN = 0;
             @synchronized (gProbeResults) {
-                tot = (NSInteger)gProbeResults.count;
-                for (NSString *h in gProbeResults.allKeys) if (gProbeResults[h].boolValue) okN++;
+                for (NSString *h in gProbeResults.allKeys) {
+                    int v = [gProbeResults[h] intValue];
+                    if (v == 1) okN++;
+                    else if (v == 2) icmpN++;
+                    else unkN++;
+                }
             }
-            VNCLog(@"batch done (ok=%ld/%ld, tested=%lu/%lu)",
-                   (long)okN, (long)tot, (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
+            VNCLog(@"batch done (ok=%ld icmp=%ld unknown=%ld, tested=%lu/%lu)",
+                   (long)okN, (long)icmpN, (long)unkN,
+                   (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
         }
         VNCPanelRefresh();
         if (gProbePending) {          // 数据变了 → 全部重来
@@ -1116,8 +1127,8 @@ static NSArray<VNCServer *> *VNCSortedProbeList(void) {
     [arr sortUsingComparator:^NSComparisonResult(VNCServer *a, VNCServer *b) {
         BOOL oa = NO, ob = NO;
         @synchronized (gProbeResults) {
-            oa = gProbeResults[a.host].boolValue;
-            ob = gProbeResults[b.host].boolValue;
+            oa = ([gProbeResults[a.host] intValue] == 1);
+            ob = ([gProbeResults[b.host] intValue] == 1);
         }
         if (oa != ob) return oa ? NSOrderedAscending : NSOrderedDescending;
         double da = a.delay > 0 ? a.delay : 99999;
@@ -1136,22 +1147,25 @@ static void VNCPanelRefresh(void) {
     lastPR = nowPR;
     @try {
         NSMutableString *sb = [NSMutableString string];
-        NSUInteger okN = 0, testedN = 0, shown = 0;
+        NSUInteger okN = 0, icmpN = 0, unkN = 0, testedN = 0, shown = 0;
         NSArray *arr = VNCSortedProbeList();
         for (VNCServer *sv in arr) {
-            BOOL ok = NO; BOOL has = NO;
+            int st = -1; BOOL has = NO;
             @synchronized (gProbeResults) {
                 NSNumber *v = gProbeResults[sv.host];
-                has = (v != nil); ok = has ? v.boolValue : NO;
+                has = (v != nil); st = has ? [v intValue] : -1;
             }
             if (!has) continue;          // 没测过的先不显示
             testedN++;
-            if (ok) okN++;
+            if (st == 1) okN++;
+            else if (st == 2) icmpN++;
+            else unkN++;
             if (shown >= 300) continue;
             NSString *name = sv.displayName.length ? sv.displayName : (sv.aliasName ?: @"?");
             NSString *d = (sv.delay > 0) ? [NSString stringWithFormat:@"%ldms", (long)sv.delay] : @"-";
+            NSString *mark = (st == 1) ? @"✅" : (st == 2 ? @"❌" : @"⚠️");
             [sb appendFormat:@"%@ %@  %@  %@:%ld\n",
-             ok ? @"✅" : @"❌", name, d, sv.host, (long)sv.port];
+             mark, name, d, sv.host, (long)sv.port];
             shown++;
         }
         if (testedN > shown) {
@@ -1159,8 +1173,9 @@ static void VNCPanelRefresh(void) {
         }
         NSUInteger totalN = gProbeAll ? gProbeAll.count : arr.count;
         NSString *header = [NSString stringWithFormat:
-            @"可连 %lu / 已测 %lu（共 %lu）\n\n",
-            (unsigned long)okN, (unsigned long)testedN, (unsigned long)totalN];
+            @"可连 %lu / 无响应 %lu / 不可达 %lu（已测 %lu，共 %lu）\n\n",
+            (unsigned long)okN, (unsigned long)unkN, (unsigned long)icmpN,
+            (unsigned long)testedN, (unsigned long)totalN];
         gPanelLabel.text = [header stringByAppendingString:sb];
         CGFloat lw = gPanelScroll ? gPanelScroll.bounds.size.width - 20 : 300;
         CGSize sz = [gPanelLabel sizeThatFits:CGSizeMake(lw, CGFLOAT_MAX)];
@@ -1191,6 +1206,7 @@ static void VNCPanelRefresh(void) {
 
 static void VNCPanelClose(void) {
     @try { [gPanelBg removeFromSuperview]; } @catch (NSException *e) {}
+    if (gBar) gBar.hidden = NO;            // ★ 恢复底部 banner
     gPanelBg = nil;
     gPanelLabel = nil;
     gPanelScroll = nil;
@@ -1234,9 +1250,9 @@ static void VNCPanelOpen(UIWindow *win) {
         [gPanelScroll addSubview:lb];
         [gPanelBg addSubview:gPanelScroll];
 
-        // 底部：再测 100 条
+        // 底部：再测 100 条（上移 20，避开 home indicator）
         gNextBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        gNextBtn.frame = CGRectMake(0, ph - 36, W, 36);
+        gNextBtn.frame = CGRectMake(0, ph - 56, W, 36);
         gNextBtn.backgroundColor = [UIColor colorWithRed:0.0 green:0.4 blue:0.12 alpha:1];
         [gNextBtn setTitle:@"再测 100 条 ▾" forState:UIControlStateNormal];
         [gNextBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -1253,7 +1269,7 @@ static void VNCPanelOpen(UIWindow *win) {
 
         gPanelBg.layer.zPosition = 4000;
         [win addSubview:gPanelBg];
-        if (gBar) [win bringSubviewToFront:gBar];
+        if (gBar) gBar.hidden = YES;      // ★ 隐藏底部 banner（不再叠在面板上）
         gPanelOpen = YES;
         VNCPanelRefresh();
         VNCLog(@"panel opened");
@@ -1322,24 +1338,27 @@ static void VNCUpdateBar(void) {
     last = now;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gBarLabel) return;
-        NSInteger done = 0, okCount = 0;
+        NSInteger done = 0, okCount = 0, icmpCount = 0, unkCount = 0;
         @synchronized (gProbeResults) {
             done = (NSInteger)gProbeResults.count;
             for (NSString *h in gProbeResults.allKeys) {
-                if (gProbeResults[h].boolValue) okCount++;
+                int v = [gProbeResults[h] intValue];
+                if (v == 1) okCount++;
+                else if (v == 2) icmpCount++;
+                else unkCount++;
             }
         }
         NSInteger total = (NSInteger)gProbeAll.count;
         NSString *txt;
         if (gBatchProbing) {
-            txt = [NSString stringWithFormat:@"探测中 已测 %ld/%ld 可连 %ld ▾",
-                   (long)done, (long)total, (long)okCount];
+            txt = [NSString stringWithFormat:@"探测中 已测 %ld/%ld 可连 %ld ⚠️%ld ❌%ld ▾",
+                   (long)done, (long)total, (long)okCount, (long)unkCount, (long)icmpCount];
         } else if (gProbeAll && gProbeCursor < gProbeAll.count) {
-            txt = [NSString stringWithFormat:@"已测 %ld/%ld 可连 %ld 点面板继续 ▾",
-                   (long)done, (long)total, (long)okCount];
+            txt = [NSString stringWithFormat:@"已测 %ld/%ld 可连 %ld ⚠️%ld ❌%ld 点面板继续 ▾",
+                   (long)done, (long)total, (long)okCount, (long)unkCount, (long)icmpCount];
         } else {
-            txt = [NSString stringWithFormat:@"全部测完 可连 %ld/%ld  ▾点我展开",
-                   (long)okCount, (long)total];
+            txt = [NSString stringWithFormat:@"全部测完 可连 %ld ⚠️%ld ❌%ld /%ld ▾",
+                   (long)okCount, (long)unkCount, (long)icmpCount, (long)total];
         }
         gBarLabel.text = txt;
         VNCPanelRefresh();
