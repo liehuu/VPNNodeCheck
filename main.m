@@ -943,12 +943,16 @@ static void VNCRunProbes(void) {
             dispatch_semaphore_signal(sem);
             @synchronized (gProbeResults) {
                 // 0=未知 1=OK 2=ICMP 不可达
+                // ★ 系统 VPN 当前连着的 host 一定是能连的 → 探测失败也不覆盖
+                BOOL active = (gActiveVPNHost.length && [gActiveVPNHost isEqualToString:s.host]);
+                if (active) ok = YES;
                 gProbeResults[s.host] = ok ? @1 : (icmp ? @2 : @0);
             }
             {
                 static int pN = 0;
                 int n = __sync_fetch_and_add(&pN, 1);
-                if (n < 12 || (n % 50) == 0) {
+                // ★ OK 必打（不节流）；失败按 12 条 + 每 50 条打一次
+                if (ok || n < 12 || (n % 50) == 0) {
                     VNCLog(@"probe %@:%ld(%@) -> %@", s.host, (long)s.port,
                            VNCPortIsUDP(s.port) ? @"udp" : @"tcp",
                            ok ? @"OK" : (icmp ? @"ICMP-unreach" : @"no-reply"));
@@ -974,6 +978,17 @@ static void VNCRunProbes(void) {
             VNCLog(@"batch done (ok=%ld icmp=%ld unknown=%ld, tested=%lu/%lu)",
                    (long)okN, (long)icmpN, (long)unkN,
                    (unsigned long)gProbeCursor, (unsigned long)gProbeAll.count);
+            {
+                NSMutableArray *oks = [NSMutableArray array];
+                @synchronized (gProbeResults) {
+                    for (NSString *h in gProbeResults.allKeys) {
+                        if ([gProbeResults[h] intValue] == 1) [oks addObject:h];
+                    }
+                }
+                if (oks.count > 0 && oks.count <= 30) {
+                    VNCLog(@"OK hosts: %@", [oks componentsJoinedByString:@","]);
+                }
+            }
         }
         VNCPanelRefresh();
         if (gProbePending) {          // 数据变了 → 全部重来
