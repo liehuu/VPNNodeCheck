@@ -16,6 +16,7 @@
 #import <netinet/tcp.h>
 #import <arpa/inet.h>
 #import <netdb.h>
+#import <net/if.h>
 #import <unistd.h>
 #import <fcntl.h>
 #import <errno.h>
@@ -628,6 +629,24 @@ static int VNCBuildUDPProbePacket(NSInteger port, uint8_t *buf, size_t cap) {
     return 1;
 }
 
+// ★ VPN 连上后默认路由走隧道，探测包会被 VPN 截走 → 全 FAIL。
+//   用 IP_BOUND_IF 把探测 socket 绑到物理网卡（en0=WiFi / pdp_ip0=蜂窝），绕过 VPN。
+//   返回 YES 表示绑定成功（或不需要绑定）。
+static BOOL VNCBindToPhysicalInterface(int fd) {
+    if (fd < 0) return NO;
+    // 候选接口：en0(WiFi)、pdp_ip0(蜂窝)、en1
+    const char *ifnames[] = { "en0", "pdp_ip0", "en1" };
+    for (int i = 0; i < 3; i++) {
+        unsigned int ifindex = if_nametoindex(ifnames[i]);
+        if (ifindex > 0) {
+            if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex)) == 0) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 static __thread BOOL gLastUDPWasICMP = NO;   // 线程局部：本次 UDP 探测是否收到 ICMP 不可达
 static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
     if (!host.length || port <= 0) return NO;
@@ -643,6 +662,7 @@ static BOOL VNCUDPProbe(NSString *host, NSInteger port, int timeoutSec) {
     for (struct addrinfo *p = res; p && !ok; p = p->ai_next) {
         int fd = socket(p->ai_family, SOCK_DGRAM, 0);
         if (fd < 0) continue;
+        VNCBindToPhysicalInterface(fd);      // ★ 绕过 VPN 隧道
         int flags = fcntl(fd, F_GETFL, 0);
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         int r = connect(fd, p->ai_addr, p->ai_addrlen);
@@ -797,6 +817,16 @@ static void VNCUpdateBar(void);
 static void VNCPanelRefresh(void);
 static void VNCPanelOpen(UIWindow *win);
 static void VNCPanelClose(void);
+
+// 清空探测结果后，把「系统 VPN 当前连着的 host」重新标回 @1（否则被探测结果写回 @0 就丢了）
+static void VNCReapplyActiveHost(void) {
+    NSString *ah = gActiveVPNHost;
+    if (ah.length == 0) return;
+    @synchronized (gProbeResults) {
+        if (!gProbeResults) gProbeResults = [NSMutableDictionary dictionary];
+        gProbeResults[ah] = @1;
+    }
+}
 
 static void VNCOnActiveVPNHost(NSString *host) {
     if (host.length == 0) return;
@@ -995,6 +1025,7 @@ static void VNCRunProbes(void) {
             gProbePending = NO;
             gProbeAll = nil; gProbeCursor = 0; gProbeTargets = nil;
             @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
+            VNCReapplyActiveHost();          // ★ 清空后把当前连着的节点标回 ✅
             VNCRunProbes();
         }
     });
@@ -1106,6 +1137,7 @@ static BOOL VNCReloadServers(BOOL quiet) {
         gProbeCursor = 0;
         gProbeTargets = nil;
         @synchronized (gProbeResults) { [gProbeResults removeAllObjects]; }
+        VNCReapplyActiveHost();          // ★ 同上
         VNCRunProbes();
     }
     return YES;
